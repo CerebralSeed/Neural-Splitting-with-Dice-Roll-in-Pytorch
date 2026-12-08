@@ -21,6 +21,7 @@ from splitnn.attention import (
     split_attention_heads,
 )
 from splitnn.dice import roll_dice
+from splitnn.graph import split_graph
 from splitnn.gradients import accumulate_gradients, gradients_average
 from splitnn.split import DEFAULT_BIAS_NUDGE, split_neurons
 from splitnn.transformer import split_ffn_neurons
@@ -38,6 +39,7 @@ __all__ = [
     "loader_kwargs",
     "roll_dice",
     "split_attention_heads",
+    "split_graph",
     "split_ffn_neurons",
     "split_neurons",
 ]
