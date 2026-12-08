@@ -1,43 +1,256 @@
-# Neural Splitting with Dice Roll in Pytorch
-## Introduction
-This demonstrates a dynamic neural splitting module implemented in Pytorch and combined with a "best of n" starting parameters. 
+# Neural Splitting with Dice Roll
 
-## Summary of Files
-Example files implementing Neural Splitting with Dice Roll for CPU and GPU are in the main directory. 
+Grow a PyTorch network during training without changing the function it computes, then let the new copies learn apart. A best-of-n "dice roll" picks the starting weights while the network is still small.
 
-NN-Definitions.py is a copy of the custom code that makes up the Neural Splitting with Dice Roll. 
+The idea was prototyped in TensorFlow ([Splitting-Neurons](https://github.com/therealjjj77/Splitting-Neurons)). The write-up is [Machine Learning Granularity by Splitting Neurons](https://medium.com/analytics-vidhya/machine-learning-granularity-by-splitting-neurons-fd2f02e07817). This repository is the PyTorch implementation.
 
-Research folder contains research done on the Neural Splitting and Dice Roll algorithms. 
+## Why start small and then grow
 
+Training searches a loss surface with one axis per parameter. A bad random start is a basin you may never leave, and that risk grows as axes are added.
 
-## Motivation for Neuron Splitting
-Consider the Island Problem: we find ourselves on an island in the ocean and the only way off the island is to find the lowest point. However, there is a dense fog so we can't see very far. But we have a flat XY map of the island boundaries and can instantly teleport anywhere we desire within those boundaries. How could we quickly find the lowest point on the island? 
+Picture an island in dense fog. You can teleport, but you can only see the slope under your feet, and you want the lowest point. Dividing the island into a few equal patches and sampling the center of each is cheap when the island is small. In a network the same idea means: start narrow, score several random initializations, train, then widen the network without throwing away the function it has already learned.
 
-We could divide the island into four equal partitions and teleport to the center of each of these. Once there, we could measure altitude(loss) and slope and find the best combination of these before we begin on foot. 
+The identity underneath that last step is a dot product. Duplicate one entry of a vector and split the paired coefficient in half, and the product is unchanged. Check it in the spreadsheet ([xls](neural-network-granularity.xls), [ods](neural-network-granularity.ods)) or in the figure:
 
-However, in the problem of machine learning, we aren't just dealing with the X and Y axes. Each parameter in the network is an axis. For each axis added, the number of partitions increase by two times. Thus 2^n are the total number of partitions with n number of parameters. In order to increase our likelihood of finding a good set of starting parameters and avoiding the local minima problem, we would need a small number of total parameters. 
+![Duplicating one vector entry and halving the paired coefficient leaves the dot product unchanged](matrix-dot-identity2.png)
 
-If we started with a smaller set of parameters, how could we go about increasing the number of neurons without changing the output? Consider the following:
-![Vector Dot Product Identity](https://github.com/CerebralSeed/Neural-Splitting-with-Dice-Roll-in-Pytorch/blob/main/matrix-dot-identity2.png)
-(Feel free to check this for yourself in a spreadsheet.)
+## How a split preserves the output
 
-Matrix multiplication, as used in neural networks, is just a multiplication of many individual vectors. If we want to split neurons without disrupting the networks progress, we need to simply clone the target biases, clone the weights before those biases, and take the weights after the target biases and clone and divide these by the number of splits on that neuron. I've attached a simple example in a spreadsheet, so one can easily verify that this method works in preserving the output. Please find that here:
+A neuron with incoming weights \(w\), bias \(b\), activation \(f\), and outgoing weights \(w_{\text{out}}\) contributes
 
-https://github.com/CerebralSeed/Neural-Splitting-with-Dice-Roll-in-Pytorch/blob/main/neural-network-granularity.xls
+\[
+h = f(w \cdot x + b), \qquad y = \cdots + w_{\text{out}}\, h + \cdots
+\]
 
-Now that we have a way to split neurons, how can we go about intelligently choosing which neurons to split? Each time we run data through our network, we accumulate losses for backpropagation. Loss tells us how far a parameter is away from the data we are feeding the network. Parameters which have seen all of the data and have a high amount of loss would seem like the perfect candidates for splitting. And that is what this algorithm does. 
+Replace it by \(n\) copies that share \(w\) and \(b\), and give each copy the outgoing weights \(w_{\text{out}} / n\). Every copy emits the same \(h\), and the next layer sees
 
-## Motivation for Dice Roll
-Secondly, now that we can begin with a smaller network size, how can we go about testing out random starting parameters for an ideal fit? And this is what Dice Roll does. It takes the smaller specified number of batches of training data and runs it through a random parameter set candidate, calculating the loss. These parameters get saved and it begins with a new random parameter set candidate. If the new candidate exhibits lower loss, the old candidate is tossed in favor of the new. This helps to automate avoiding a bad starting set of parameters. And since the network size is relatively small, the process can take place very quickly. 
+\[
+\sum_{j=1}^{n} \frac{w_{\text{out}}}{n}\, h = w_{\text{out}}\, h.
+\]
 
-## Getting Started
-Download the file splitnn.py to your working folder. Then use import splitnn in your imports. A working example on a Conv2D net on CIFAR10 is provided in the working-example folder.  
+Nothing else moves, so the whole network function is unchanged for any elementwise \(f\) (ReLU, sigmoid, linear, and so on). In exact arithmetic the two forwards match. In float32 they match to numerical noise.
 
-Steps:
-1. (Line 75 in sample_network_CIFAR10.py) Optional: After defining your model, call splitnn.roll_dice. This will test random starting parameters for a best fit, before training commences. You'll need to define the following: splitnn.roll_dice(model, criterion, batches, rolls, device, trainloader). Model, criterion, device and trainloader do not need further explanation(see Pytorch documentation). "batches" here means how many batches to run per roll(it is not batch_size). For example, if you set this to 10, then it will take 10 batches to test each roll. You'll want to set this to <1% of your total data/batch_size for quick testing with a large dataset. Roll is the number of attempts taken to find better parameters.
-2. (Line 65 in sample_network_CIFAR10.py) Set any views inside your forward pass to dynamically get the size of the previous layer's output. i.e. getattr(self, 'ftc1').out_features
-3. (Line 86 in sample_network_CIFAR10.py) Define a variable(accumulated_grad) as an empty list []. This will be used for accumulating gradients. 
-4. (Line 103 in sample_network_CIFAR10.py) Define the variable from 2 with splitnn.accumulate_gradients. I.e accumulated_grad=splitnn.accumulated_gradients(model.parameters(), accumulated_grad)
-5. (Line 110 in sample_network_CIFAR10.py) Define a variable with splitnn.gradients_average, calling in the variable from step 3. Pass in the number of samples in your training set. I.e. accumulated_grad = splitnn.gradients_average(accumulated_grad, len(trainset)). 
-6. (Line 113 in sample_network_CIFAR10.py) Call the splitnn.split_neurons function on your model. You will call it as: splitnn.split_neurons(model, accumulated_grad, optimizer, splits, cutoffadd, cutoffrem, max_params). Model and optimizer do not need further explanation. If you plotted the sum of the gradients during an epoch using a histogram, you'll see it makes a log normal distribution, to where the median is at the peak value. cutoffadd is added to 1 and multiplied by that peak value. This sets the cutoff for neurons that should split being any above this value. cutoffrem combines two functions in one, depending upon the range in which it is set. If cutoffrem is between 0 and 1, it will be subtracted from 1 and multiplied by the peak value. This means the closer to 1 it is, the less neurons removed, while the closer to 0, the more neurons removed. If cutoffrem is defined as less than 0, it will instead remove any neurons whose biases are below the value set. The latter method is highly experimental and did not show any benefit thus far. max_params defines the number of total parameters you'd like the model to stop adding any more neurons. For example, if your gpu can only handle around 350 million parameters, you may want to set this to around 320 million. It is always good, though, to save your model between epochs, just in case. Splits defines how many new neurons are split from each neuron that meets the split requirement.
-7. During training and saving your model state, make sure to take note of the print out for the various layer sizes. You'll need to update the model features/channels accordingly when loading back the model state for production or further training.
+`splits` is how many **extra** copies to add, so \(n = \text{splits} + 1\). Incoming weights are cloned. Every outgoing copy, including the original neuron, is divided by \(n\).
+
+A pure clone leaves the two copies interchangeable, so gradient descent has no reason to make them different. The default split adds a small \(\varepsilon\) (`splitnn.DEFAULT_BIAS_NUDGE`, `1e-3`) to one copy's bias and subtracts the same \(\varepsilon\) from the other. The shifts sum to zero, so a linear unit is still exactly the same function. A nonlinearity stays close: away from a kink, \(f(z+\varepsilon)+f(z-\varepsilon)\) is \(2f(z)\), and near a kink the miss is on the order of \(\varepsilon\). Later updates can then pull the copies apart. The 2021 code multiplied only the new biases by `(1 + splits/1000)`, a one-sided bump that moves the function. Pass `bias_nudge=0` when you want an exact clone instead. With more than one extra copy the shifts alternate \(+\varepsilon, -\varepsilon\), and the last copy absorbs the remainder so the group still sums to zero.
+
+Convolution channels are neurons too. Splitting one clones its filter and bias, clones a following batch-norm's scale, shift, and running stats for that channel, and divides the next layer's incoming weights. When the next layer is linear, those weights are the contiguous block of the flattened feature map that belongs to the channel (`torch.flatten` on NCHW). The block length is the feature-map size, not the kernel size.
+
+Removing a neuron is separate and does **not** preserve the output. It drops that neuron's contribution.
+
+## Which neurons are split
+
+After `backward`, `accumulate_gradients` adds `|gradient|` into a dict keyed by parameter name. Signed gradients cancel across a step, so a neuron that is pushed up and then down looks idle. Magnitudes do not. Call it once per step, after `backward` and before `zero_grad`.
+
+`gradients_average` then divides every stored tensor by the number of samples those steps covered. The original routine meant to do this and did not: the division was written into a loop variable and thrown away. The split decision itself only compares a neuron with its layer mean, so the scale does not change who is picked. The stored values are still the per-sample magnitudes.
+
+A neuron's score is its **bias** gradient (one number per output). Layers without a bias use the mean absolute weight gradient of that output instead. Let \(\mu\) be the mean score in the layer.
+
+- **Split** when the score is above \(\mu (1 + \text{cutoffadd})\). Raise `cutoffadd` to split fewer neurons. The magnitudes in a trained layer are roughly log-normal, so the mean sits near the peak and the tail past it is the set still moving.
+- **Remove** when `0 < cutoffrem < 1` and the score is below \(\mu (1 - \text{cutoffrem})\). `cutoffrem` of `0` or at least `1` turns removal off. A negative `cutoffrem` instead removes neurons whose bias is below that value. That second rule was experimental and did not help in the original trials.
+- The last linear or convolution layer is the output head and is never split.
+- If the model already has more than `max_params` parameters, the call does nothing. One call can still overshoot that budget, because the check happens once and then every neuron that qualifies is split.
+
+Run this between epochs, not in the middle of a batch, so a neuron is not scored on the unsettled step right after it was created.
+
+## Dice roll
+
+`roll_dice` draws `rolls` fresh initializations (`reset_parameters` on every module that has it) and scores each one on the same `batches` minibatches, in eval mode, with no optimizer step. The initialization with the lowest loss is loaded back into the model.
+
+Scoring is one batched forward via `torch.func.vmap` when the model allows it, and a plain loop over candidates otherwise. Caching one slice of data means a lucky shuffle cannot crown a different winner. While the network is narrow this search is cheap, which is the reason to start small.
+
+The 2021 routine never actually kept the winner: `layer2 = layer` only rebound a loop variable, so training started from the last draw. It also walked the loader again for every roll, so each draw saw different rows.
+
+## Install
+
+Python 3.10+ and PyTorch 2.2 or newer. CPU and CUDA are the same code. Tensors follow the parameter device.
+
+```bash
+pip install -e .
+# MNIST / CIFAR example
+pip install -e ".[examples]"
+# tests
+pip install -e ".[dev]"
+pytest
+```
+
+`requirements.txt` lists the same runtime and test dependencies.
+
+## Usage
+
+Register linear and convolution layers in forward order. Keep the forward pass dynamic: `torch.flatten`, not a view that bakes in today's width. A hard-coded `view` breaks on the next split.
+
+```python
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+import splitnn
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+loader_kw = splitnn.loader_kwargs(device)  # workers, pin_memory
+pin = loader_kw["pin_memory"]
+
+# inputs, targets = ...
+loader = DataLoader(TensorDataset(inputs, targets), batch_size=32, shuffle=True, **loader_kw)
+
+model = Net().to(device)  # layers registered in forward order
+criterion = nn.CrossEntropyLoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+
+splitnn.roll_dice(model, criterion, loader, batches=2, rolls=8, device=device)
+
+for epoch in range(epochs):
+    accumulated = {}
+    seen = 0
+    for x, y in loader:
+        x = x.to(device, non_blocking=pin)
+        y = y.to(device, non_blocking=pin)
+        optimizer.zero_grad(set_to_none=True)
+        loss = criterion(model(x), y)
+        loss.backward()
+        splitnn.accumulate_gradients(model, accumulated)
+        optimizer.step()
+        seen += y.size(0)
+    splitnn.gradients_average(accumulated, seen)
+    optimizer = splitnn.split_neurons(
+        model,
+        accumulated,
+        optimizer,
+        splits=1,        # one extra copy of each selected neuron
+        cutoffadd=0.5,   # higher: fewer splits
+        cutoffrem=1.0,   # 1.0 disables removal
+        max_params=12_000_000,
+        # bias_nudge defaults to +1e-3 on one copy and -1e-3 on the other.
+        # Pass 0 for an exact clone.
+        verbose=1,
+    )
+```
+
+`split_neurons` returns the same optimizer. Its Adam or SGD moments are index-mapped onto the new parameter shapes, so the next `step` works without building a new optimizer. Moments are copied with their neurons. They are not rescaled when outgoing weights are divided.
+
+`torch.save(model, path)` keeps the grown shapes. A `state_dict` will not load into a module that was constructed at the old width. `splitnn.layer_sizes(model)` reports `(fan_in, fan_out)` for each linear and convolution layer.
+
+Scripts:
+
+- `python examples/synthetic_smoke.py` — a few dozen steps on random 8×8 images. Checks that a split leaves outputs unchanged, then trains another epoch on the grown net. This is the short run used to verify the package.
+- `python examples/image_classifier.py --dataset mnist --epochs 1 --max-steps 30` — MNIST or `--dataset cifar10`. Same device path, pinned memory and non-blocking copies on CUDA, worker processes when you ask for them.
+- `python examples/transformer_ffn.py` — a tiny transformer language model. Splits feed-forward neurons, checks the logits, saves the grown module, and trains a few more steps.
+
+## Taking a run live
+
+This is the path from a small trainable net to a checkpoint you can load for inference.
+
+1. Install the package into the environment that will train (`pip install -e .`). Use one device for the whole run: `cuda` if you have it, otherwise `cpu`. `loader_kwargs` turns on pinned memory and workers only for CUDA. Move each batch with `non_blocking=True` when `pin_memory` is set.
+2. Build the model small. Register linear and convolution layers in forward order, and flatten with `torch.flatten` so a later split can change the width. Roll the dice on a few batches before the first epoch (`roll_dice`). That search is only cheap while the net is narrow.
+3. Train one epoch. After each `backward`, and before `zero_grad`, call `accumulate_gradients`. At the end of the epoch call `gradients_average` with the number of samples you actually saw.
+4. Call `split_neurons` (or `split_ffn_neurons` for a transformer) and keep the optimizer it returns. The next epoch's `step` uses the grown parameters and the copied Adam or SGD moments. Do this between epochs, not mid-batch.
+5. Watch the printed widths. If nothing grows, lower `cutoffadd`. If it grows too fast, raise it. Leave `cutoffrem` at `1` until you have a reason to delete neurons. Deleting changes the function. The default `±1e-3` bias nudge does not, beyond a small nonlinearity error.
+6. Save the module itself, not a `state_dict` aimed at the original class:
+
+```python
+torch.save(model, "grown.pt")
+model = torch.load("grown.pt", weights_only=False, map_location="cpu")
+model.eval()
+```
+
+The loaded object already has the grown `Linear` and `Conv` modules. `layer_sizes(model)` tells you the widths if you would rather rebuild the class by hand and then `load_state_dict`. From there, inference is an ordinary `eval` forward. Keep training by building the optimizer on `model.parameters()` after the load. Moments are not stored in the module, so a fresh optimizer starts with empty Adam statistics. Split again later the same way.
+
+## Transformers
+
+Feed-forward hidden units are the neurons. In a pre-norm block
+
+\[
+y = x + W_{\text{down}}\, f(W_{\text{up}} x + b)
+\]
+
+cloning one row of \(W_{\text{up}}\) and \(b\), and dividing the matching column of \(W_{\text{down}}\) by the number of copies, leaves \(y\) unchanged. Attention, layer-norm, and the embedding stay at `d_model`.
+
+```python
+optimizer = splitnn.split_ffn_neurons(
+    model,
+    accumulated,
+    optimizer,
+    splits=1,
+    cutoffadd=0.5,
+    cutoffrem=1.0,
+    verbose=1,
+)
+```
+
+`nn.TransformerEncoderLayer` is picked up automatically (`linear1` / `linear2`), as are `fc1`/`fc2`, `up_proj`/`down_proj`, `c_fc`/`c_proj`, and `wi`/`wo` when those attributes are `nn.Linear`. Other names go in `pair_names=(("up", "down"),)`. GPT-2's fused `Conv1D`, whose weight is stored transposed, is not an `nn.Linear` and is not split by this function.
+
+This is the per-neuron version of the loss-preserving width growth in Shen, Walsh, Keutzer, Dodge, Peters, and Beltagy, [Staged Training for Transformer Language Models](https://arxiv.org/abs/2203.06211) (arXiv:2203.06211). Their operator doubles the residual stream of an entire GPT-2, including embeddings and attention, and divides the logit projection by two so the loss is unchanged. They also copy Adam moments, for the same reason this library remaps optimizer state: otherwise the steps right after growth are spent re-estimating them. `split_ffn_neurons` does not double `d_model`. Running `split_neurons` on a transformer would, and the residual add would stop matching. Use `split_ffn_neurons` instead.
+
+## Doubling one attention head
+
+`nn.MultiheadAttention` uses one width for the residual stream, the stacked heads, and the output, so adding a head there widens the whole layer. `MultiHeadAttention` keeps `d_model` fixed. Head \(h\) contributes
+
+\[
+y_h = W_{\text{out},h}\, \mathrm{softmax}(Q_h K_h^\top / \sqrt{d})\, V_h
+\]
+
+and the block adds \(\sum_h y_h\). Cloning \(Q_h\), \(K_h\), and \(V_h\), and giving each copy half of \(W_{\text{out},h}\), leaves that sum unchanged. The same input still produces the same output. Layer-norm and the feed-forward block stay as they are.
+
+Which head to double is a loss recorded per head, not one number for the whole attention module. The forward keeps each head's attention output. After `backward`, \(|\partial L/\partial h|\) is summed over the batch, the sequence, and the head channels into that head's own slot, and those slots are added across steps. A head is doubled when its total is above \(\mu (1 + \text{cutoffadd})\).
+
+```python
+splitnn.adopt_multihead_attention(model)  # stock MultiheadAttention -> MultiHeadAttention
+# inside the training step, after loss.backward():
+splitnn.accumulate_head_losses(model, head_losses)
+# between epochs:
+optimizer = splitnn.split_attention_heads(
+    model, head_losses, optimizer, splits=1, cutoffadd=0.0, verbose=1,
+)
+```
+
+`cutoffadd=0` doubles every head strictly above the mean of its layer. `bias_nudge` defaults to `0`, an exact clone. A nonzero nudge is applied only to the value bias, `+eps` on one copy and `-eps` on the other. Query and key biases stay exact, because a shift there would change the softmax. A value-bias shift cancels, because each attention row sums to one.
+
+`python examples/double_head.py` trains four steps, prints the four head losses, doubles the heads above the mean, and checks the output. On CPU that run went from 4 heads to 6, left `d_model` at 32, and moved the output by about `2e-7`.
+
+On CUDA, `loader_kwargs` pins host memory and defaults to a few workers. Pass `non_blocking=True` on `.to(device)` so the copy can overlap. On CPU the default is zero workers; both examples accept an explicit worker count, and the smoke script uses two.
+
+## Results
+
+These numbers are the original CIFAR-10 trials stored under [`Research/`](Research/README.md). They were not re-run on the modernized code.
+
+**Limited time** (7 minutes, 10 runs). The test networks started narrow (300, then 25, then 15 channels), rolled the dice, and split after each epoch. Each control started already at the width that test run finished with, and did not roll or split.
+
+- Accuracy about **11.93%** higher on average
+- Loss about **17.86%** lower on average
+
+Every test run beat its control. At 100 rolls the search itself spent over a minute of the budget, so later runs used 30. Write-up and table: [`Research/Limited Time Trial`](Research/Limited%20Time%20Trial/README.md).
+
+**Unlimited time** (train until validation accuracy peaks, then keep going for twice that long; 10 runs).
+
+- Accuracy about **4.79%** higher
+- Loss about **12.01%** lower
+- Best result in about **47.25%** less time
+
+Write-up and table: [`Research/Unlimited Time Trial`](Research/Unlimited%20Time%20Trial/README.md).
+
+The unlimited-time notes are also where accumulation switched from signed gradients to magnitudes. Signed values cancelled, the histogram was not the log-normal the cutoff assumes, and the first layer split far more often than the later ones. Magnitudes fixed that, and the cutoff moved to "mean times `(1 + cutoffadd)`".
+
+## Limits
+
+- Layers are paired in the order they were registered. That order has to be the order of `forward`. On a transformer, call `split_ffn_neurons` instead of `split_neurons`. It grows the feed-forward hidden size and leaves `d_model` alone.
+- `Conv1d` and `Conv2d` with `groups != 1` cannot be the layer that *receives* a split. `LayerNorm` between splittable layers is rejected. GPT-2's transposed `Conv1D` feed-forward is not an `nn.Linear`. The old file had an unfinished GRU splitter; `split_neurons` never called it, and it is not in this package.
+- The forward pass has to follow the grown widths.
+- Neuron removal changes the function. A pure split does not.
+- `max_params` is checked once per call.
+- Dice roll wants a `vmap`-friendly `forward`. Ordinary `nn` layers are. If `vmap` refuses the model, candidates are scored one at a time.
+
+## Layout
+
+- `splitnn/` — the library, including `split_ffn_neurons` for transformers
+- `examples/synthetic_smoke.py` — short end-to-end run
+- `examples/image_classifier.py` — MNIST or CIFAR-10
+- `examples/transformer_ffn.py` — split feed-forward neurons, save, keep training
+- `examples/double_head.py` — score each attention head on its own loss, double the heavy ones
+- `tests/` — output preservation, transformer FFN splits, and training through a split
+- `Research/` — the original trials, left as they were
+- `Deprecated/` — the 2021 sources, including `splitnn-v1.04.py`
+- `neural-network-granularity.xls` — the spreadsheet check of the identity
+
+## License
+
+GPL-2.0-only. There is no warranty. See [LICENSE](LICENSE).

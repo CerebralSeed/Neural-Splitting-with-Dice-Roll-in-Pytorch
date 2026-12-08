@@ -1,0 +1,8 @@
+# Runtime. Python 3.10+ and a current PyTorch 2.x (CPU or CUDA build).
+torch>=2.2
+
+# Tests.
+pytest>=8
+
+# Optional, for examples/image_classifier.py (MNIST and CIFAR-10):
+# torchvision
