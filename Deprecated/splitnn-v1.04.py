@@ -1,3 +1,5 @@
+# ARCHIVED original implementation (v1.04, 2021). Kept for reference.
+# The maintained code is the splitnn package. See README.md.
 # v1.04
 #DO NOT REMOVE - If you copy or use any part of this file, please note the license and warranty conditions found here: https://github.com/CerebralSeed/Neural-Splitting-with-Dice-Roll-in-Pytorch
 
