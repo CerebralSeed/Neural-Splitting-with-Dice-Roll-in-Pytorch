@@ -181,6 +181,32 @@ optimizer = splitnn.split_ffn_neurons(
 
 This is the per-neuron version of the loss-preserving width growth in Shen, Walsh, Keutzer, Dodge, Peters, and Beltagy, [Staged Training for Transformer Language Models](https://arxiv.org/abs/2203.06211) (arXiv:2203.06211). Their operator doubles the residual stream of an entire GPT-2, including embeddings and attention, and divides the logit projection by two so the loss is unchanged. They also copy Adam moments, for the same reason this library remaps optimizer state: otherwise the steps right after growth are spent re-estimating them. `split_ffn_neurons` does not double `d_model`. Running `split_neurons` on a transformer would, and the residual add would stop matching. Use `split_ffn_neurons` instead.
 
+## Doubling one attention head
+
+`nn.MultiheadAttention` uses one width for the residual stream, the stacked heads, and the output, so adding a head there widens the whole layer. `MultiHeadAttention` keeps `d_model` fixed. Head \(h\) contributes
+
+\[
+y_h = W_{\text{out},h}\, \mathrm{softmax}(Q_h K_h^\top / \sqrt{d})\, V_h
+\]
+
+and the block adds \(\sum_h y_h\). Cloning \(Q_h\), \(K_h\), and \(V_h\), and giving each copy half of \(W_{\text{out},h}\), leaves that sum unchanged. The same input still produces the same output. Layer-norm and the feed-forward block stay as they are.
+
+Which head to double is a loss recorded per head, not one number for the whole attention module. The forward keeps each head's attention output. After `backward`, \(|\partial L/\partial h|\) is summed over the batch, the sequence, and the head channels into that head's own slot, and those slots are added across steps. A head is doubled when its total is above \(\mu (1 + \text{cutoffadd})\).
+
+```python
+splitnn.adopt_multihead_attention(model)  # stock MultiheadAttention -> MultiHeadAttention
+# inside the training step, after loss.backward():
+splitnn.accumulate_head_losses(model, head_losses)
+# between epochs:
+optimizer = splitnn.split_attention_heads(
+    model, head_losses, optimizer, splits=1, cutoffadd=0.0, verbose=1,
+)
+```
+
+`cutoffadd=0` doubles every head strictly above the mean of its layer. `bias_nudge` defaults to `0`, an exact clone. A nonzero nudge is applied only to the value bias, `+eps` on one copy and `-eps` on the other. Query and key biases stay exact, because a shift there would change the softmax. A value-bias shift cancels, because each attention row sums to one.
+
+`python examples/double_head.py` trains four steps, prints the four head losses, doubles the heads above the mean, and checks the output. On CPU that run went from 4 heads to 6, left `d_model` at 32, and moved the output by about `2e-7`.
+
 On CUDA, `loader_kwargs` pins host memory and defaults to a few workers. Pass `non_blocking=True` on `.to(device)` so the copy can overlap. On CPU the default is zero workers; both examples accept an explicit worker count, and the smoke script uses two.
 
 ## Results
@@ -219,6 +245,7 @@ The unlimited-time notes are also where accumulation switched from signed gradie
 - `examples/synthetic_smoke.py` — short end-to-end run
 - `examples/image_classifier.py` — MNIST or CIFAR-10
 - `examples/transformer_ffn.py` — split feed-forward neurons, save, keep training
+- `examples/double_head.py` — score each attention head on its own loss, double the heavy ones
 - `tests/` — output preservation, transformer FFN splits, and training through a split
 - `Research/` — the original trials, left as they were
 - `Deprecated/` — the 2021 sources, including `splitnn-v1.04.py`
