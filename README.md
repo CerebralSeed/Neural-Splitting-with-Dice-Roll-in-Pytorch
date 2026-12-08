@@ -207,6 +207,24 @@ optimizer = splitnn.split_attention_heads(
 
 `python examples/double_head.py` trains four steps, prints the four head losses, doubles the heads above the mean, and checks the output. On CPU that run went from 4 heads to 6, left `d_model` at 32, and moved the output by about `2e-7`.
 
+## Skip connections
+
+`split_neurons` pairs layers in registration order. A skip breaks that: the tensor added back to an earlier activation has to keep the original width. `split_graph` traces the forward pass and splits a neuron only when every use of its activation is a later convolution or linear (plus channel-wise ops such as batch-norm and ReLU). An add, a concatenation, or the model output locks that width, so the residual branch stays put.
+
+```python
+optimizer = splitnn.split_graph(
+    model,
+    example_batch,          # one input, or a tuple, used only for shapes
+    accumulated,
+    optimizer,
+    splits=1,
+    cutoffadd=0.5,
+    cutoffrem=1.0,
+)
+```
+
+On a residual block `x + down(relu(up(x)))` this grows `up` and divides `down`'s incoming weights. `down`'s output stays the same width as `x`. A conv bottleneck grows the two middle convolutions and leaves the projection that meets the skip alone. A hidden unit that fans out to two linears divides both of them.
+
 On CUDA, `loader_kwargs` pins host memory and defaults to a few workers. Pass `non_blocking=True` on `.to(device)` so the copy can overlap. On CPU the default is zero workers; both examples accept an explicit worker count, and the smoke script uses two.
 
 ## Results

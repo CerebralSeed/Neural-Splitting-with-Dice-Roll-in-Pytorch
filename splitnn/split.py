@@ -47,7 +47,7 @@ from splitnn.util import count_parameters
 # scale, but the shift is equal and opposite instead of a one-sided multiply.
 DEFAULT_BIAS_NUDGE = 1e-3
 
-_CONV = (nn.Conv1d, nn.Conv2d)
+_CONV = (nn.Conv1d, nn.Conv2d, nn.Conv3d)
 _BATCHNORM = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
 
 
