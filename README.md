@@ -16,23 +16,23 @@ The identity underneath that last step is a dot product. Duplicate one entry of 
 
 ## How a split preserves the output
 
-A neuron with incoming weights \(w\), bias \(b\), activation \(f\), and outgoing weights \(w_{\text{out}}\) contributes
+A neuron with incoming weights $w$, bias $b$, activation $f$, and outgoing weights $w_{\text{out}}$ contributes
 
-\[
+$$
 h = f(w \cdot x + b), \qquad y = \cdots + w_{\text{out}}\, h + \cdots
-\]
+$$
 
-Replace it by \(n\) copies that share \(w\) and \(b\), and give each copy the outgoing weights \(w_{\text{out}} / n\). Every copy emits the same \(h\), and the next layer sees
+Replace it by $n$ copies that share $w$ and $b$, and give each copy the outgoing weights $w_{\text{out}} / n$. Every copy emits the same $h$, and the next layer sees
 
-\[
+$$
 \sum_{j=1}^{n} \frac{w_{\text{out}}}{n}\, h = w_{\text{out}}\, h.
-\]
+$$
 
-Nothing else moves, so the whole network function is unchanged for any elementwise \(f\) (ReLU, sigmoid, linear, and so on). In exact arithmetic the two forwards match. In float32 they match to numerical noise.
+Nothing else moves, so the whole network function is unchanged for any elementwise $f$ (ReLU, sigmoid, linear, and so on). In exact arithmetic the two forwards match. In float32 they match to numerical noise.
 
-`splits` is how many **extra** copies to add, so \(n = \text{splits} + 1\). Incoming weights are cloned. Every outgoing copy, including the original neuron, is divided by \(n\).
+`splits` is how many **extra** copies to add, so $n = \text{splits} + 1$. Incoming weights are cloned. Every outgoing copy, including the original neuron, is divided by $n$.
 
-A pure clone leaves the two copies interchangeable, so gradient descent has no reason to make them different. The default split adds a small \(\varepsilon\) (`splitnn.DEFAULT_BIAS_NUDGE`, `1e-3`) to one copy's bias and subtracts the same \(\varepsilon\) from the other. The shifts sum to zero, so a linear unit is still exactly the same function. A nonlinearity stays close: away from a kink, \(f(z+\varepsilon)+f(z-\varepsilon)\) is \(2f(z)\), and near a kink the miss is on the order of \(\varepsilon\). Later updates can then pull the copies apart. The 2021 code multiplied only the new biases by `(1 + splits/1000)`, a one-sided bump that moves the function. Pass `bias_nudge=0` when you want an exact clone instead. With more than one extra copy the shifts alternate \(+\varepsilon, -\varepsilon\), and the last copy absorbs the remainder so the group still sums to zero.
+A pure clone leaves the two copies interchangeable, so gradient descent has no reason to make them different. The default split adds a small $\varepsilon$ (`splitnn.DEFAULT_BIAS_NUDGE`, `1e-3`) to one copy's bias and subtracts the same $\varepsilon$ from the other. The shifts sum to zero, so a linear unit is still exactly the same function. A nonlinearity stays close: away from a kink, $f(z+\varepsilon)+f(z-\varepsilon)$ is $2f(z)$, and near a kink the miss is on the order of $\varepsilon$. Later updates can then pull the copies apart. The 2021 code multiplied only the new biases by `(1 + splits/1000)`, a one-sided bump that moves the function. Pass `bias_nudge=0` when you want an exact clone instead. With more than one extra copy the shifts alternate $+\varepsilon, -\varepsilon$, and the last copy absorbs the remainder so the group still sums to zero.
 
 Convolution channels are neurons too. Splitting one clones its filter and bias, clones a following batch-norm's scale, shift, and running stats for that channel, and divides the next layer's incoming weights. When the next layer is linear, those weights are the contiguous block of the flattened feature map that belongs to the channel (`torch.flatten` on NCHW). The block length is the feature-map size, not the kernel size.
 
@@ -44,10 +44,10 @@ After `backward`, `accumulate_gradients` adds `|gradient|` into a dict keyed by 
 
 `gradients_average` then divides every stored tensor by the number of samples those steps covered. The original routine meant to do this and did not: the division was written into a loop variable and thrown away. The split decision itself only compares a neuron with its layer mean, so the scale does not change who is picked. The stored values are still the per-sample magnitudes.
 
-A neuron's score is its **bias** gradient (one number per output). Layers without a bias use the mean absolute weight gradient of that output instead. Let \(\mu\) be the mean score in the layer.
+A neuron's score is its **bias** gradient (one number per output). Layers without a bias use the mean absolute weight gradient of that output instead. Let $\mu$ be the mean score in the layer.
 
-- **Split** when the score is above \(\mu (1 + \text{cutoffadd})\). Raise `cutoffadd` to split fewer neurons. The magnitudes in a trained layer are roughly log-normal, so the mean sits near the peak and the tail past it is the set still moving.
-- **Remove** when `0 < cutoffrem < 1` and the score is below \(\mu (1 - \text{cutoffrem})\). `cutoffrem` of `0` or at least `1` turns removal off. A negative `cutoffrem` instead removes neurons whose bias is below that value. That second rule was experimental and did not help in the original trials.
+- **Split** when the score is above $\mu (1 + \text{cutoffadd})$. Raise `cutoffadd` to split fewer neurons. The magnitudes in a trained layer are roughly log-normal, so the mean sits near the peak and the tail past it is the set still moving.
+- **Remove** when `0 < cutoffrem < 1` and the score is below $\mu (1 - \text{cutoffrem})$. `cutoffrem` of `0` or at least `1` turns removal off. A negative `cutoffrem` instead removes neurons whose bias is below that value. That second rule was experimental and did not help in the original trials.
 - The last linear or convolution layer is the output head and is never split.
 - If the model already has more than `max_params` parameters, the call does nothing. One call can still overshoot that budget, because the check happens once and then every neuron that qualifies is split.
 
@@ -159,11 +159,11 @@ The loaded object already has the grown `Linear` and `Conv` modules. `layer_size
 
 Feed-forward hidden units are the neurons. In a pre-norm block
 
-\[
+$$
 y = x + W_{\text{down}}\, f(W_{\text{up}} x + b)
-\]
+$$
 
-cloning one row of \(W_{\text{up}}\) and \(b\), and dividing the matching column of \(W_{\text{down}}\) by the number of copies, leaves \(y\) unchanged. Attention, layer-norm, and the embedding stay at `d_model`.
+cloning one row of $W_{\text{up}}$ and $b$, and dividing the matching column of $W_{\text{down}}$ by the number of copies, leaves $y$ unchanged. Attention, layer-norm, and the embedding stay at `d_model`.
 
 ```python
 optimizer = splitnn.split_ffn_neurons(
@@ -183,15 +183,15 @@ This is the per-neuron version of the loss-preserving width growth in Shen, Wals
 
 ## Doubling one attention head
 
-`nn.MultiheadAttention` uses one width for the residual stream, the stacked heads, and the output, so adding a head there widens the whole layer. `MultiHeadAttention` keeps `d_model` fixed. Head \(h\) contributes
+`nn.MultiheadAttention` uses one width for the residual stream, the stacked heads, and the output, so adding a head there widens the whole layer. `MultiHeadAttention` keeps `d_model` fixed. Head $h$ contributes
 
-\[
+$$
 y_h = W_{\text{out},h}\, \mathrm{softmax}(Q_h K_h^\top / \sqrt{d})\, V_h
-\]
+$$
 
-and the block adds \(\sum_h y_h\). Cloning \(Q_h\), \(K_h\), and \(V_h\), and giving each copy half of \(W_{\text{out},h}\), leaves that sum unchanged. The same input still produces the same output. Layer-norm and the feed-forward block stay as they are.
+and the block adds $\sum_h y_h$. Cloning $Q_h$, $K_h$, and $V_h$, and giving each copy half of $W_{\text{out},h}$, leaves that sum unchanged. The same input still produces the same output. Layer-norm and the feed-forward block stay as they are.
 
-Which head to double is a loss recorded per head, not one number for the whole attention module. The forward keeps each head's attention output. After `backward`, \(|\partial L/\partial h|\) is summed over the batch, the sequence, and the head channels into that head's own slot, and those slots are added across steps. A head is doubled when its total is above \(\mu (1 + \text{cutoffadd})\).
+Which head to double is a loss recorded per head, not one number for the whole attention module. The forward keeps each head's attention output. After `backward`, $|\partial L/\partial h|$ is summed over the batch, the sequence, and the head channels into that head's own slot, and those slots are added across steps. A head is doubled when its total is above $\mu (1 + \text{cutoffadd})$.
 
 ```python
 splitnn.adopt_multihead_attention(model)  # stock MultiheadAttention -> MultiHeadAttention
