@@ -17,6 +17,7 @@ CPU and CUDA use the same functions. Tensors follow each parameter's device.
 from splitnn.dice import roll_dice
 from splitnn.gradients import accumulate_gradients, gradients_average
 from splitnn.split import DEFAULT_BIAS_NUDGE, split_neurons
+from splitnn.transformer import split_ffn_neurons
 from splitnn.util import count_parameters, layer_sizes, loader_kwargs
 
 __all__ = [
@@ -27,6 +28,7 @@ __all__ = [
     "layer_sizes",
     "loader_kwargs",
     "roll_dice",
+    "split_ffn_neurons",
     "split_neurons",
 ]
 

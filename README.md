@@ -134,6 +134,52 @@ Scripts:
 
 - `python examples/synthetic_smoke.py` — a few dozen steps on random 8×8 images. Checks that a split leaves outputs unchanged, then trains another epoch on the grown net. This is the short run used to verify the package.
 - `python examples/image_classifier.py --dataset mnist --epochs 1 --max-steps 30` — MNIST or `--dataset cifar10`. Same device path, pinned memory and non-blocking copies on CUDA, worker processes when you ask for them.
+- `python examples/transformer_ffn.py` — a tiny transformer language model. Splits feed-forward neurons, checks the logits, saves the grown module, and trains a few more steps.
+
+## Taking a run live
+
+This is the path from a small trainable net to a checkpoint you can load for inference.
+
+1. Install the package into the environment that will train (`pip install -e .`). Use one device for the whole run: `cuda` if you have it, otherwise `cpu`. `loader_kwargs` turns on pinned memory and workers only for CUDA. Move each batch with `non_blocking=True` when `pin_memory` is set.
+2. Build the model small. Register linear and convolution layers in forward order, and flatten with `torch.flatten` so a later split can change the width. Roll the dice on a few batches before the first epoch (`roll_dice`). That search is only cheap while the net is narrow.
+3. Train one epoch. After each `backward`, and before `zero_grad`, call `accumulate_gradients`. At the end of the epoch call `gradients_average` with the number of samples you actually saw.
+4. Call `split_neurons` (or `split_ffn_neurons` for a transformer) and keep the optimizer it returns. The next epoch's `step` uses the grown parameters and the copied Adam or SGD moments. Do this between epochs, not mid-batch.
+5. Watch the printed widths. If nothing grows, lower `cutoffadd`. If it grows too fast, raise it. Leave `cutoffrem` at `1` until you have a reason to delete neurons. Deleting changes the function. The default `±1e-3` bias nudge does not, beyond a small nonlinearity error.
+6. Save the module itself, not a `state_dict` aimed at the original class:
+
+```python
+torch.save(model, "grown.pt")
+model = torch.load("grown.pt", weights_only=False, map_location="cpu")
+model.eval()
+```
+
+The loaded object already has the grown `Linear` and `Conv` modules. `layer_sizes(model)` tells you the widths if you would rather rebuild the class by hand and then `load_state_dict`. From there, inference is an ordinary `eval` forward. Keep training by building the optimizer on `model.parameters()` after the load. Moments are not stored in the module, so a fresh optimizer starts with empty Adam statistics. Split again later the same way.
+
+## Transformers
+
+Feed-forward hidden units are the neurons. In a pre-norm block
+
+\[
+y = x + W_{\text{down}}\, f(W_{\text{up}} x + b)
+\]
+
+cloning one row of \(W_{\text{up}}\) and \(b\), and dividing the matching column of \(W_{\text{down}}\) by the number of copies, leaves \(y\) unchanged. Attention, layer-norm, and the embedding stay at `d_model`.
+
+```python
+optimizer = splitnn.split_ffn_neurons(
+    model,
+    accumulated,
+    optimizer,
+    splits=1,
+    cutoffadd=0.5,
+    cutoffrem=1.0,
+    verbose=1,
+)
+```
+
+`nn.TransformerEncoderLayer` is picked up automatically (`linear1` / `linear2`), as are `fc1`/`fc2`, `up_proj`/`down_proj`, `c_fc`/`c_proj`, and `wi`/`wo` when those attributes are `nn.Linear`. Other names go in `pair_names=(("up", "down"),)`. GPT-2's fused `Conv1D`, whose weight is stored transposed, is not an `nn.Linear` and is not split by this function.
+
+This is the per-neuron version of the loss-preserving width growth in Shen, Walsh, Keutzer, Dodge, Peters, and Beltagy, [Staged Training for Transformer Language Models](https://arxiv.org/abs/2203.06211) (arXiv:2203.06211). Their operator doubles the residual stream of an entire GPT-2, including embeddings and attention, and divides the logit projection by two so the loss is unchanged. They also copy Adam moments, for the same reason this library remaps optimizer state: otherwise the steps right after growth are spent re-estimating them. `split_ffn_neurons` does not double `d_model`. Running `split_neurons` on a transformer would, and the residual add would stop matching. Use `split_ffn_neurons` instead.
 
 On CUDA, `loader_kwargs` pins host memory and defaults to a few workers. Pass `non_blocking=True` on `.to(device)` so the copy can overlap. On CPU the default is zero workers; both examples accept an explicit worker count, and the smoke script uses two.
 
@@ -160,8 +206,8 @@ The unlimited-time notes are also where accumulation switched from signed gradie
 
 ## Limits
 
-- Layers are paired in the order they were registered. That order has to be the order of `forward`.
-- `Conv1d` and `Conv2d` with `groups != 1` cannot be the layer that *receives* a split. `LayerNorm` between splittable layers is rejected. The old file had an unfinished GRU splitter; `split_neurons` never called it, and it is not in this package.
+- Layers are paired in the order they were registered. That order has to be the order of `forward`. On a transformer, call `split_ffn_neurons` instead of `split_neurons`. It grows the feed-forward hidden size and leaves `d_model` alone.
+- `Conv1d` and `Conv2d` with `groups != 1` cannot be the layer that *receives* a split. `LayerNorm` between splittable layers is rejected. GPT-2's transposed `Conv1D` feed-forward is not an `nn.Linear`. The old file had an unfinished GRU splitter; `split_neurons` never called it, and it is not in this package.
 - The forward pass has to follow the grown widths.
 - Neuron removal changes the function. A pure split does not.
 - `max_params` is checked once per call.
@@ -169,10 +215,11 @@ The unlimited-time notes are also where accumulation switched from signed gradie
 
 ## Layout
 
-- `splitnn/` — the library
+- `splitnn/` — the library, including `split_ffn_neurons` for transformers
 - `examples/synthetic_smoke.py` — short end-to-end run
 - `examples/image_classifier.py` — MNIST or CIFAR-10
-- `tests/` — output preservation, and training through a split
+- `examples/transformer_ffn.py` — split feed-forward neurons, save, keep training
+- `tests/` — output preservation, transformer FFN splits, and training through a split
 - `Research/` — the original trials, left as they were
 - `Deprecated/` — the 2021 sources, including `splitnn-v1.04.py`
 - `neural-network-granularity.xls` — the spreadsheet check of the identity
