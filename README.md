@@ -61,6 +61,18 @@ Each roll resets the same module, scores the cached batches one at a time, and k
 
 The 2021 routine never actually kept the winner: `layer2 = layer` only rebound a loop variable, so training started from the last draw. It also walked the loader again for every roll, so each draw saw different rows.
 
+## Why the dice roll: avoiding bad initializations
+
+Some random initializations train poorly, and the bad ones often show up before a long run. [Dodge et al. 2020, Fine-Tuning Pretrained Language Models: Weight Initializations, Data Orders, and Early Stopping](https://arxiv.org/abs/2002.06305) found that unlucky seeds are consistent, are detectable early, and that stopping them early saves compute. [Picard 2021, torch.manual_seed(3407) is all you need](https://arxiv.org/abs/2109.08203) measured large seed-to-seed variance on CIFAR-10, including outlier seeds. [Lu et al. 2019, Dying ReLU and Initialization](https://arxiv.org/abs/1903.06733) describes a sharper failure: a deep ReLU network can be born dead at initialization and then never train.
+
+The scale of the draw is part of the cause. [He et al. 2015, Delving Deep into Rectifiers](https://arxiv.org/abs/1502.01852) and [Glorot & Bengio 2010](https://proceedings.mlr.press/v9/glorot10a.html) showed that the variance of the initial weights decides whether a deep net trains. [Frankle & Carbin 2019, The Lottery Ticket Hypothesis](https://arxiv.org/abs/1803.03635) makes the matching point about which weights: specific initial values matter, not just the architecture.
+
+`roll_dice` screens the small starting network before any real training. It draws `rolls` candidate initializations (`reset_parameters` on every module that has it), scores each on the same few cached minibatches, and loads the lowest loss back into the model. Scoring is a no-grad forward in eval mode, with no optimizer step. A non-finite score is discarded, and if every roll is non-finite the call raises instead of starting training. Screening many initializations is cheap because the network is still narrow. Splitting then grows that network without changing the function it computes, so training continues from a start that already scored well. A secondary benefit of splitting: a stuck run is visible within the first epoch or two, while the network is still small and a failed start is cheap to abandon.
+
+### Results (CIFAR-10, 10 runs per arm)
+
+> **TODO:** The timed and untimed results will be filled in here (10 runs per arm). This subsection has no numbers yet.
+
 ## Install
 
 Python 3.10+ and PyTorch 2.2 or newer. CPU and CUDA are the same code. Tensors follow the parameter device.
