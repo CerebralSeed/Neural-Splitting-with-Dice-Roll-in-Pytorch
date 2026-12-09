@@ -62,6 +62,47 @@ def test_roll_dice_keeps_best_initialization_not_the_last() -> None:
         assert not torch.allclose(model.weight, last_state["weight"])
 
 
+def test_roll_dice_matches_sequential_per_batch_scoring() -> None:
+    """The kept weights are the lowest per-batch mean, and rolls are not stacked."""
+    import inspect
+
+    import splitnn.dice as dice
+
+    source = inspect.getsource(dice)
+    assert "vmap" not in source
+    assert "torch.stack" not in source
+
+    torch.manual_seed(0)
+    model = nn.Linear(4, 2)
+    probe = nn.Linear(4, 2)
+    inputs = torch.randn(20, 4)
+    targets = torch.randint(0, 2, (20,))
+    loader = DataLoader(TensorDataset(inputs, targets), batch_size=10, shuffle=False)
+    criterion = nn.CrossEntropyLoss()
+    cached = [(inputs[:10], targets[:10]), (inputs[10:], targets[10:])]
+
+    roll_dice(model, criterion, loader, batches=2, rolls=6, seed=123)
+
+    torch.manual_seed(123)
+    best_loss = float("inf")
+    best_state = None
+    with torch.no_grad():
+        for _ in range(6):
+            probe.apply(_reset_parameters)
+            total = 0.0
+            for batch_inputs, batch_targets in cached:
+                total += float(criterion(probe(batch_inputs), batch_targets))
+            loss = total / len(cached)
+            if loss < best_loss:
+                best_loss = loss
+                best_state = {key: value.clone() for key, value in probe.state_dict().items()}
+    assert best_state is not None
+    for key, value in best_state.items():
+        assert torch.allclose(model.state_dict()[key], value)
+        assert value.shape == model.state_dict()[key].shape
+        assert value.shape[0] != 6
+
+
 def test_roll_dice_batchnorm_and_then_one_step() -> None:
     torch.manual_seed(0)
 

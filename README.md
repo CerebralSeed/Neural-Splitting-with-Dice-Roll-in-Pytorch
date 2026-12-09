@@ -57,7 +57,7 @@ Run this between epochs, not in the middle of a batch, so a neuron is not scored
 
 `roll_dice` draws `rolls` fresh initializations (`reset_parameters` on every module that has it) and scores each one on the same `batches` minibatches, in eval mode, with no optimizer step. The initialization with the lowest loss is loaded back into the model.
 
-Scoring is one batched forward via `torch.func.vmap` when the model allows it, and a plain loop over candidates otherwise. Caching one slice of data means a lucky shuffle cannot crown a different winner. While the network is narrow this search is cheap, which is the reason to start small.
+Each roll resets the same module, scores the cached batches one at a time, and keeps a copy of the weights only when that roll is the best so far. Two copies of the parameters are in memory: the module being scored, and the winner. Caching one slice of data means a lucky shuffle cannot crown a different winner. While the network is narrow this search is cheap, which is the reason to start small.
 
 The 2021 routine never actually kept the winner: `layer2 = layer` only rebound a loop variable, so training started from the last draw. It also walked the loader again for every roll, so each draw saw different rows.
 
@@ -255,7 +255,7 @@ The unlimited-time notes are also where accumulation switched from signed gradie
 - The forward pass has to follow the grown widths.
 - Neuron removal changes the function. A pure split does not.
 - `max_params` is checked once per call.
-- Dice roll wants a `vmap`-friendly `forward`. Ordinary `nn` layers are. If `vmap` refuses the model, candidates are scored one at a time.
+- Dice roll scores one initialization at a time on the cached batches. It does not stack the candidates.
 
 ## Layout
 
