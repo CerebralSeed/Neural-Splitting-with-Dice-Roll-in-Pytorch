@@ -246,6 +246,8 @@ Every test run beat its control. At 100 rolls the search itself spent over a min
 
 Write-up and table: [`Research/Unlimited Time Trial`](Research/Unlimited%20Time%20Trial/README.md).
 
+`examples/cifar10_limited_trial.py` repeats both protocols as a three-arm study (`dice_split`, `split`, and a control built at the `dice_split` width). `MODE=timed` is the 7-minute budget. `MODE=untimed` trains until test accuracy peaks, then for twice as many epochs as it took to get there, with `MAX_EPOCHS` as a cap. The JSON and a per-epoch checkpoint are written as it goes, so a restart resumes the unfinished run.
+
 The unlimited-time notes are also where accumulation switched from signed gradients to magnitudes. Signed values cancelled, the histogram was not the log-normal the cutoff assumes, and the first layer split far more often than the later ones. Magnitudes fixed that, and the cutoff moved to "mean times `(1 + cutoffadd)`".
 
 ## Limits

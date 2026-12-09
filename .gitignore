@@ -7,3 +7,5 @@ dist/
 build/
 data/
 .venv/
+cifar10_trial_*.json
+cifar10_trial_*_ckpts/
