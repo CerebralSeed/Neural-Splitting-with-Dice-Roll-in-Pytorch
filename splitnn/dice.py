@@ -10,18 +10,19 @@ initializers can be compared before training starts. Every candidate sees the
 same cached minibatches, in eval mode, with no optimizer step. The draw with
 the lowest loss is written back into the model.
 
-Candidates are scored together with ``torch.func.vmap`` when the forward pass
-allows it. If it does not, scoring falls back to one candidate at a time.
+Rolls are scored one at a time. The live module is one copy of the weights.
+The best initialization so far is the only other copy. A roll that does not
+win is discarded when the next ``reset_parameters`` overwrites the module.
 """
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Iterable
 
 import torch
 import torch.nn as nn
-from torch.func import functional_call, vmap
 
 
 def _reset_parameters(module: nn.Module) -> None:
@@ -34,89 +35,66 @@ def _cache_batches(
     loader: Iterable,
     batches: int,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    inputs_list: list[torch.Tensor] = []
-    targets_list: list[torch.Tensor] = []
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Keep the first ``batches`` minibatches. They are not concatenated."""
+    cached: list[tuple[torch.Tensor, torch.Tensor]] = []
     for batch in loader:
         if not isinstance(batch, (tuple, list)) or len(batch) < 2:
             raise TypeError(
                 "trainloader must yield (inputs, targets) batches; "
                 f"got {type(batch).__name__}"
             )
-        inputs_list.append(batch[0])
-        targets_list.append(batch[1])
-        if len(inputs_list) >= batches:
+        cached.append((batch[0], batch[1]))
+        if len(cached) >= batches:
             break
-    if not inputs_list:
+    if not cached:
         raise ValueError("trainloader did not yield any batches")
-    if len(inputs_list) < batches:
+    if len(cached) < batches:
         warnings.warn(
             f"Requested {batches} dice-roll batches but the loader only "
-            f"yielded {len(inputs_list)}.",
+            f"yielded {len(cached)}.",
             RuntimeWarning,
             stacklevel=3,
         )
     non_blocking = device.type == "cuda"
-    inputs = torch.cat(inputs_list, 0).to(device, non_blocking=non_blocking)
-    targets = torch.cat(targets_list, 0).to(device, non_blocking=non_blocking)
-    return inputs, targets
-
-
-def _sample_initializations(
-    model: nn.Module,
-    rolls: int,
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    """Stack ``rolls`` fresh ``reset_parameters`` draws along a new leading axis."""
-    param_names = [name for name, _ in model.named_parameters()]
-    buffer_names = [name for name, _ in model.named_buffers()]
-    if not param_names:
-        raise ValueError("roll_dice requires a model with parameters")
-    params: dict[str, list[torch.Tensor]] = {name: [] for name in param_names}
-    buffers: dict[str, list[torch.Tensor]] = {name: [] for name in buffer_names}
-    for _ in range(rolls):
-        model.apply(_reset_parameters)
-        for name, param in model.named_parameters():
-            params[name].append(param.detach().clone())
-        for name, buf in model.named_buffers():
-            buffers[name].append(buf.detach().clone())
-    stacked_params = {name: torch.stack(values, 0) for name, values in params.items()}
-    stacked_buffers = {name: torch.stack(values, 0) for name, values in buffers.items()}
-    return stacked_params, stacked_buffers
-
-
-def _score_initializations(
-    model: nn.Module,
-    params: dict[str, torch.Tensor],
-    buffers: dict[str, torch.Tensor],
-    inputs: torch.Tensor,
-    targets: torch.Tensor,
-    criterion: nn.Module,
-) -> torch.Tensor:
-    """Return one scalar loss per candidate. Candidates are axis 0 of each tensor."""
-
-    def one(param_tensors: dict[str, torch.Tensor], buffer_tensors: dict[str, torch.Tensor]) -> torch.Tensor:
-        prediction = functional_call(model, (param_tensors, buffer_tensors), (inputs,))
-        loss = criterion(prediction, targets)
-        if loss.ndim > 0:
-            loss = loss.mean()
-        return loss
-
-    try:
-        return vmap(one, in_dims=(0, 0))(params, buffers)
-    except (RuntimeError, NotImplementedError) as exc:
-        warnings.warn(
-            "Batched dice-roll scoring is unavailable for this model "
-            f"({type(exc).__name__}: {exc}). Scoring candidates one at a time.",
-            RuntimeWarning,
-            stacklevel=3,
+    return [
+        (
+            inputs.to(device, non_blocking=non_blocking),
+            targets.to(device, non_blocking=non_blocking),
         )
-        rolls = next(iter(params.values())).shape[0]
-        losses = []
-        for index in range(rolls):
-            param_i = {name: value[index] for name, value in params.items()}
-            buffer_i = {name: value[index] for name, value in buffers.items()}
-            losses.append(one(param_i, buffer_i))
-        return torch.stack(losses)
+        for inputs, targets in cached
+    ]
+
+
+def _batch_loss(criterion: nn.Module, prediction: torch.Tensor, targets: torch.Tensor) -> float:
+    loss = criterion(prediction, targets)
+    if loss.ndim > 0:
+        loss = loss.mean()
+    return float(loss.detach())
+
+
+def _score_roll(
+    model: nn.Module,
+    cached: list[tuple[torch.Tensor, torch.Tensor]],
+    criterion: nn.Module,
+) -> float:
+    """Mean of the per-batch losses. A non-finite batch rejects the roll."""
+    total = 0.0
+    for inputs, targets in cached:
+        value = _batch_loss(criterion, model(inputs), targets)
+        if not math.isfinite(value):
+            return float("inf")
+        total += value
+    return total / len(cached)
+
+
+def _store_best(model: nn.Module, best: dict[str, torch.Tensor] | None) -> dict[str, torch.Tensor]:
+    """Keep one extra parameter copy. Later winners overwrite that same storage."""
+    if best is None:
+        return {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
+    for name, tensor in model.state_dict().items():
+        best[name].copy_(tensor.detach())
+    return best
 
 
 def roll_dice(
@@ -149,7 +127,7 @@ def roll_dice(
     rolls:
         How many initializations to draw and score.
     device:
-        Device for the cached batch and the model. Defaults to the model's
+        Device for the cached batches and the model. Defaults to the model's
         current parameter device.
     seed:
         When set, reseed PyTorch immediately before drawing initializations so
@@ -163,12 +141,16 @@ def roll_dice(
 
     Notes
     -----
-    The 2021 assignment ``layer2 = layer`` rebound a loop variable and never
-    copied the winning tensors, so the model was left holding the last roll.
-    Scoring is a no-grad forward in eval mode. Dropout and batch-norm batch
-    statistics therefore do not decide the winner. An older experimental
-    variant took a few optimizer steps inside each roll; this matches the
-    later forward-only version and the written description of the method.
+    Each roll resets the module in place, scores the cached batches one at a
+    time, and keeps a ``state_dict`` clone only when the mean loss is the best
+    so far. That is two copies of the weights: the module, and the winner.
+    A losing draw is discarded. The 2021 assignment ``layer2 = layer`` rebound
+    a loop variable and never copied the winning tensors, so training started
+    from the last roll. Scoring is a no-grad forward in eval mode. Dropout and
+    batch-norm batch statistics therefore do not decide the winner. An older
+    experimental variant took a few optimizer steps inside each roll; this
+    matches the later forward-only version and the written description of the
+    method.
     """
     if rolls < 1:
         raise ValueError(f"rolls must be >= 1, got {rolls}")
@@ -185,34 +167,38 @@ def roll_dice(
     else:
         device = torch.device(device)
 
+    if not any(True for _ in model.parameters()):
+        raise ValueError("roll_dice requires a model with parameters")
+
     was_training = model.training
     try:
         model.to(device)
-        inputs, targets = _cache_batches(trainloader, batches, device)
+        cached = _cache_batches(trainloader, batches, device)
         # Reseed after the loader is consumed so shuffle (if any) cannot burn
         # the stream that reset_parameters is about to use.
         if seed is not None:
             torch.manual_seed(seed)
-        params, buffers = _sample_initializations(model, rolls)
         model.eval()
+        losses: list[float] = []
+        best_loss = float("inf")
+        best_state: dict[str, torch.Tensor] | None = None
         with torch.no_grad():
-            losses = _score_initializations(
-                model, params, buffers, inputs, targets, criterion
-            )
-        finite = torch.isfinite(losses)
-        if not bool(finite.any()):
+            for _ in range(rolls):
+                model.apply(_reset_parameters)
+                roll_loss = _score_roll(model, cached, criterion)
+                losses.append(roll_loss)
+                if roll_loss < best_loss:
+                    best_loss = roll_loss
+                    best_state = _store_best(model, best_state)
+        if best_state is None or not math.isfinite(best_loss):
             raise RuntimeError("Every dice roll returned a non-finite loss.")
-        losses = torch.where(finite, losses, torch.full_like(losses, float("inf")))
-        best = int(torch.argmin(losses).item())
-        chosen = {name: value[best].detach().clone() for name, value in params.items()}
-        chosen.update(
-            {name: value[best].detach().clone() for name, value in buffers.items()}
-        )
-        model.load_state_dict(chosen)
+        model.load_state_dict(best_state)
         if verbose:
-            for index, loss in enumerate(losses.tolist()):
-                mark = "  kept" if index == best else ""
-                print(f"roll {index}: loss {loss:.6f}{mark}")
+            winning = min(range(len(losses)), key=losses.__getitem__)
+            for index, loss in enumerate(losses):
+                shown = "non-finite" if not math.isfinite(loss) else f"{loss:.6f}"
+                mark = "  kept" if index == winning else ""
+                print(f"roll {index}: loss {shown}{mark}")
         return model
     finally:
         model.train(was_training)
