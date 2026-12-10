@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "Neural Splitting with Dice Roll in PyTorch"
+authors:
+  - family-names: Johnson
+    given-names: Jeremiah
+repository-code: "https://github.com/CerebralSeed/Neural-Splitting-with-Dice-Roll-in-Pytorch"
+license: GPL-2.0-only
+keywords:
+  - neural network growth
+  - neuron splitting
+  - initialization
+  - pytorch
+references:
+  - type: magazine-article
+    authors:
+      - family-names: Johnson
+        given-names: Jeremiah
+    title: "Machine Learning Granularity by Splitting Neurons"
+    journal: "Analytics Vidhya"
+    date-published: "2021-01-18"
+    url: "https://medium.com/analytics-vidhya/machine-learning-granularity-by-splitting-neurons-fd2f02e07817"
