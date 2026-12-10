@@ -71,7 +71,7 @@ The scale of the draw is part of the cause. [He et al. 2015, Delving Deep into R
 
 ### Results (CIFAR-10, 10 runs per arm)
 
-Ten runs per arm from `examples/cifar10_limited_trial.py`. The numbers under [Results](#results) are the original 2021 trials. `dice_split` rolls the dice, then splits. `split` starts at the same small width and only splits. For each seed, `control` is that seed's finished `dice_split` width and parameter count, trained from scratch with no roll and no split. Entries are mean ± sample SD.
+Updated study is in! Timed and untimed, finished on 12/10/2026. Ten runs per arm from `examples/cifar10_limited_trial.py`. The numbers under [Results](#results) are the original 2021 trials. `dice_split` rolls the dice, then splits. `split` starts at the same small width and only splits. For each seed, `control` is that seed's finished `dice_split` width and parameter count, trained from scratch with no roll and no split. Entries are mean ± sample SD.
 
 **Timed.** Each run trains for 7 minutes of wall time. The accuracy is the final test accuracy.
 
