@@ -71,7 +71,29 @@ The scale of the draw is part of the cause. [He et al. 2015, Delving Deep into R
 
 ### Results (CIFAR-10, 10 runs per arm)
 
-> **TODO:** The timed and untimed results will be filled in here (10 runs per arm). This subsection has no numbers yet.
+Ten runs per arm from `examples/cifar10_limited_trial.py`. The numbers under [Results](#results) are the original 2021 trials. `dice_split` rolls the dice, then splits. `split` starts at the same small width and only splits. For each seed, `control` is that seed's finished `dice_split` width and parameter count, trained from scratch with no roll and no split. Entries are mean ± sample SD.
+
+**Timed.** Each run trains for 7 minutes of wall time. The accuracy is the final test accuracy.
+
+| Arm | Final test accuracy | Mean epochs |
+| --- | ---: | ---: |
+| dice_split | 72.92% ± 0.58 | 11.7 |
+| split | 73.39% ± 0.69 | 11.5 |
+| control | 51.45% ± 16.10 | 7.7 |
+
+Control run i=1 stayed at 10%, chance level. With that run left out, the control is n=9, mean 56.05%, SD 7.28, 95% CI 50.46–61.64, median 56.14%. Against all 10 control runs, `dice_split` is about +21.5 points and `split` about +21.9, both p≈0.002, d≈1.9. Against the nine-run control: `dice_split` +16.87 (p=1.1e-4, d=3.37), `split` +17.34 (p=9e-5, d=3.46). Mann-Whitney p≈0.0003 with the stuck run included and with it left out. `dice_split` minus `split` is −0.47 accuracy points (p=0.12). `split` had the lower loss (p=0.02).
+
+**Untimed.** Each run trains until its test accuracy peaks, then for twice as many epochs as it took to reach that peak, with a cap of 100 epochs. The runs finished on 10 December 2026 at 12:10 PM UTC+7, with no errors. Peak test accuracy is the headline number.
+
+| Arm | Peak test accuracy | 95% CI | Total minutes | Minutes to peak | Mean epochs |
+| --- | --- | --- | ---: | ---: | ---: |
+| dice_split | 73.90% ± 0.29 | 73.69–74.10 | 38.9 ± 20.3 | 10.8 ± 7.3 | 49.0 |
+| split | 74.03% ± 0.46 | 73.69–74.36 | 31.8 ± 14.2 | 8.6 ± 4.9 | 41.7 |
+| control | 62.62% ± 5.68 | 58.56–66.69 | 71.0 ± 16.4 | 26.0 ± 8.6 | 82.9 |
+
+`dice_split` versus control: accuracy +11.28 points (p=0.00014, d=2.80), total time −32.1 min (p=0.0011, d=−1.74), time to peak −15.2 min (p=0.0005, d=−1.91). `split` versus control: accuracy +11.40 points (p=0.00013, d=2.83), total time −39.2 min (p=0.00002, d=−2.55), time to peak −17.5 min (p=0.00006, d=−2.51). `dice_split` versus `split`: accuracy −0.13 points (p=0.47, d=−0.33), with no significant difference in time. Control peaks ranged from 50.4% to 68.2%. The splitting arms ranged from 73.3% to 74.9%. The 100-epoch cap was hit by `dice_split` run i=2 and by control runs i=0, 3, 6, and 8. After the peak, both splitting arms overfit: test loss rises from about 0.8 at its lowest to between 2 and 9 at the end, and final accuracy is 1–3 points below the peak. Control overfits less, and its peak is lower.
+
+**Failed runs.** In the timed study, 0 of 20 runs in the two splitting arms failed, and 1 of 10 control runs did. In the untimed study, no run in any arm failed. A Fisher exact test on 0/20 versus 1/10 gives p≈0.33, so the counts by themselves are an observation and are not a significant difference. Splitting makes a problematic run visible in the first epoch or two, while the network is still small. The dice roll is there so training starts from an initialization that already scored as trainable.
 
 ## Install
 
