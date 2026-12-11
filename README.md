@@ -1,20 +1,14 @@
-# Neural Splitting with Dice Roll
+# Neural Splitting
 
-Grow a PyTorch network during training without changing the function it computes, then let the new copies learn apart. A best-of-n "dice roll" picks the starting weights while the network is still small.
+Grow a PyTorch network during training without changing the function it computes. Start narrow. After an epoch, split the neurons that are still moving: clone the incoming weights, divide every outgoing weight by the number of copies, and copy the optimizer moments onto the new shapes. The function is unchanged at the moment of the split. The new copies then learn apart. Early epochs stay cheap while the network is narrow, and a stuck run shows up while the network is still small. A best-of-n [dice roll](#optional-dice-roll) can screen the starting weights first. It is optional. On CIFAR-10, splitting alone matched the dice-roll arm on accuracy, and on training time when there was no time limit.
 
 The idea was prototyped in TensorFlow ([Splitting-Neurons](https://github.com/therealjjj77/Splitting-Neurons)). The write-up is [Machine Learning Granularity by Splitting Neurons](https://medium.com/analytics-vidhya/machine-learning-granularity-by-splitting-neurons-fd2f02e07817). This repository is the PyTorch implementation.
 
-## Why start small and then grow
+## How a split preserves the output
 
-Training searches a loss surface with one axis per parameter. A bad random start is a basin you may never leave, and that risk grows as axes are added.
-
-Picture an island in dense fog. You can teleport, but you can only see the slope under your feet, and you want the lowest point. Dividing the island into a few equal patches and sampling the center of each is cheap when the island is small. In a network the same idea means: start narrow, score several random initializations, train, then widen the network without throwing away the function it has already learned.
-
-The identity underneath that last step is a dot product. Duplicate one entry of a vector and split the paired coefficient in half, and the product is unchanged. Check it in the spreadsheet ([xls](neural-network-granularity.xls), [ods](neural-network-granularity.ods)) or in the figure:
+The identity is a dot product. Duplicate one entry of a vector and split the paired coefficient in half, and the product is unchanged. Check it in the spreadsheet ([xls](neural-network-granularity.xls), [ods](neural-network-granularity.ods)) or in the figure:
 
 ![Duplicating one vector entry and halving the paired coefficient leaves the dot product unchanged](matrix-dot-identity2.png)
-
-## How a split preserves the output
 
 A neuron with incoming weights $w$, bias $b$, activation $f$, and outgoing weights $w_{\text{out}}$ contributes
 
@@ -53,25 +47,11 @@ A neuron's score is its **bias** gradient (one number per output). Layers withou
 
 Run this between epochs, not in the middle of a batch, so a neuron is not scored on the unsettled step right after it was created.
 
-## Dice roll
+## CIFAR-10, December 2026
 
-`roll_dice` draws `rolls` fresh initializations (`reset_parameters` on every module that has it) and scores each one on the same `batches` minibatches, in eval mode, with no optimizer step. The initialization with the lowest loss is loaded back into the model.
+Ten runs per arm from `examples/cifar10_limited_trial.py`. The original 2021 trials are under [Results](#results). `split` starts narrow and only splits. `dice_split` does the same after a dice roll. For each seed, `control` is that seed's finished `dice_split` width and parameter count, trained from scratch with no roll and no split. Entries are mean ± sample SD. The untimed runs finished on 10 December 2026 at 12:10 PM UTC+7, with no errors.
 
-Each roll resets the same module, scores the cached batches one at a time, and keeps a copy of the weights only when that roll is the best so far. Two copies of the parameters are in memory: the module being scored, and the winner. Caching one slice of data means a lucky shuffle cannot crown a different winner. While the network is narrow this search is cheap, which is the reason to start small.
-
-The 2021 routine never actually kept the winner: `layer2 = layer` only rebound a loop variable, so training started from the last draw. It also walked the loader again for every roll, so each draw saw different rows.
-
-## Why the dice roll: avoiding bad initializations
-
-Some random initializations train poorly, and the bad ones often show up before a long run. [Dodge et al. 2020, Fine-Tuning Pretrained Language Models: Weight Initializations, Data Orders, and Early Stopping](https://arxiv.org/abs/2002.06305) found that unlucky seeds are consistent, are detectable early, and that stopping them early saves compute. [Picard 2021, torch.manual_seed(3407) is all you need](https://arxiv.org/abs/2109.08203) measured large seed-to-seed variance on CIFAR-10, including outlier seeds. [Lu et al. 2019, Dying ReLU and Initialization](https://arxiv.org/abs/1903.06733) describes a sharper failure: a deep ReLU network can be born dead at initialization and then never train.
-
-The scale of the draw is part of the cause. [He et al. 2015, Delving Deep into Rectifiers](https://arxiv.org/abs/1502.01852) and [Glorot & Bengio 2010](https://proceedings.mlr.press/v9/glorot10a.html) showed that the variance of the initial weights decides whether a deep net trains. [Frankle & Carbin 2019, The Lottery Ticket Hypothesis](https://arxiv.org/abs/1803.03635) makes the matching point about which weights: specific initial values matter, not just the architecture.
-
-`roll_dice` screens the small starting network before any real training. It draws `rolls` candidate initializations (`reset_parameters` on every module that has it), scores each on the same few cached minibatches, and loads the lowest loss back into the model. Scoring is a no-grad forward in eval mode, with no optimizer step. A non-finite score is discarded, and if every roll is non-finite the call raises instead of starting training. Screening many initializations is cheap because the network is still narrow. Splitting then grows that network without changing the function it computes, so training continues from a start that already scored well. A secondary benefit of splitting: a stuck run is visible within the first epoch or two, while the network is still small and a failed start is cheap to abandon.
-
-### Results (CIFAR-10, 10 runs per arm)
-
-Updated study is in! Timed and untimed, finished on 12/10/2026. Ten runs per arm from `examples/cifar10_limited_trial.py`. The numbers under [Results](#results) are the original 2021 trials. `dice_split` rolls the dice, then splits. `split` starts at the same small width and only splits. For each seed, `control` is that seed's finished `dice_split` width and parameter count, trained from scratch with no roll and no split. Entries are mean ± sample SD.
+`split` accounts for the gains on its own. In 7 minutes it reached 73.39% ± 0.69, against a control at 51.45% ± 16.10 (56.05% ± 7.28 with the stuck run left out). It also finished more epochs in that window, 11.5 versus 7.7, because the network starts narrow. With no clock, `split` peaked at 74.03% ± 0.46 after 8.6 ± 4.9 minutes, and the run took 31.8 ± 14.2 minutes. The control peaked at 62.62% ± 5.68 after 26.0 ± 8.6 minutes, and the run took 71.0 ± 16.4 minutes. `dice_split` and `split` matched on accuracy (timed −0.47 points, p=0.12; untimed −0.13 points, p=0.47, d=−0.33). In the untimed runs their training times were not significantly different. The tables are the full study.
 
 **Timed.** Each run trains for 7 minutes of wall time. The accuracy is the final test accuracy.
 
@@ -93,7 +73,25 @@ Control run i=1 stayed at 10%, chance level. With that run left out, the control
 
 `dice_split` versus control: accuracy +11.28 points (p=0.00014, d=2.80), total time −32.1 min (p=0.0011, d=−1.74), time to peak −15.2 min (p=0.0005, d=−1.91). `split` versus control: accuracy +11.40 points (p=0.00013, d=2.83), total time −39.2 min (p=0.00002, d=−2.55), time to peak −17.5 min (p=0.00006, d=−2.51). `dice_split` versus `split`: accuracy −0.13 points (p=0.47, d=−0.33), with no significant difference in time. Control peaks ranged from 50.4% to 68.2%. The splitting arms ranged from 73.3% to 74.9%. The 100-epoch cap was hit by `dice_split` run i=2 and by control runs i=0, 3, 6, and 8. After the peak, both splitting arms overfit: test loss rises from about 0.8 at its lowest to between 2 and 9 at the end, and final accuracy is 1–3 points below the peak. Control overfits less, and its peak is lower.
 
-**Failed runs.** In the timed study, 0 of 20 runs in the two splitting arms failed, and 1 of 10 control runs did. In the untimed study, no run in any arm failed. A Fisher exact test on 0/20 versus 1/10 gives p≈0.33, so the counts by themselves are an observation and are not a significant difference. Splitting makes a problematic run visible in the first epoch or two, while the network is still small. The dice roll is there so training starts from an initialization that already scored as trainable.
+**Failed runs.** In the timed study, 0 of 20 runs in the two splitting arms failed, and 1 of 10 control runs did. In the untimed study, no run in any arm failed. A Fisher exact test on 0/20 versus 1/10 gives p≈0.33, so the counts by themselves are an observation and are not a significant difference. Splitting makes a problematic run visible in the first epoch or two, while the network is still small. The dice roll is an optional screen so training can start from an initialization that already scored as trainable. See [Optional: dice roll](#optional-dice-roll).
+
+## Optional: dice roll
+
+`roll_dice` is a separate initialization screen. You do not have to call it. It draws `rolls` fresh initializations (`reset_parameters` on every module that has it) and scores each one on the same `batches` minibatches, in eval mode, with no optimizer step. The initialization with the lowest loss is loaded back into the model.
+
+Each roll resets the same module, scores the cached batches one at a time, and keeps a copy of the weights only when that roll is the best so far. Two copies of the parameters are in memory: the module being scored, and the winner. Caching one slice of data means a lucky shuffle cannot crown a different winner. A non-finite score is discarded, and if every roll is non-finite the call raises instead of starting training. Scoring is a no-grad forward. While the network is narrow this search is cheap.
+
+The 2021 routine never actually kept the winner: `layer2 = layer` only rebound a loop variable, so training started from the last draw. It also walked the loader again for every roll, so each draw saw different rows.
+
+### Why screen an initialization
+
+Training searches a loss surface with one axis per parameter. A bad random start is a basin you may never leave, and that risk grows as axes are added.
+
+Some random initializations train poorly, and the bad ones often show up before a long run. [Dodge et al. 2020, Fine-Tuning Pretrained Language Models: Weight Initializations, Data Orders, and Early Stopping](https://arxiv.org/abs/2002.06305) found that unlucky seeds are consistent, are detectable early, and that stopping them early saves compute. [Picard 2021, torch.manual_seed(3407) is all you need](https://arxiv.org/abs/2109.08203) measured large seed-to-seed variance on CIFAR-10, including outlier seeds. [Lu et al. 2019, Dying ReLU and Initialization](https://arxiv.org/abs/1903.06733) describes a sharper failure: a deep ReLU network can be born dead at initialization and then never train.
+
+The scale of the draw is part of the cause. [He et al. 2015, Delving Deep into Rectifiers](https://arxiv.org/abs/1502.01852) and [Glorot & Bengio 2010](https://proceedings.mlr.press/v9/glorot10a.html) showed that the variance of the initial weights decides whether a deep net trains. [Frankle & Carbin 2019, The Lottery Ticket Hypothesis](https://arxiv.org/abs/1803.03635) makes the matching point about which weights: specific initial values matter, not just the architecture.
+
+In the December 2026 timed study, 0 of 20 runs in the two splitting arms failed, and 1 of 10 control runs did. The untimed study had no failed run in any arm. A Fisher exact test on 0/20 versus 1/10 gives p≈0.33, so the counts by themselves are an observation and are not a significant difference. Splitting makes a problematic run visible in the first epoch or two, while the network is still small. `roll_dice` is an optional way to start from an initialization that already scored as trainable.
 
 ## Install
 
@@ -112,7 +110,7 @@ pytest
 
 ## Usage
 
-Register linear and convolution layers in forward order. Keep the forward pass dynamic: `torch.flatten`, not a view that bakes in today's width. A hard-coded `view` breaks on the next split.
+Register linear and convolution layers in forward order. Keep the forward pass dynamic: `torch.flatten`, not a view that bakes in today's width. A hard-coded `view` breaks on the next split. The `roll_dice` call in the example is optional. Omit it and the model keeps its default initialization.
 
 ```python
 import torch
@@ -175,7 +173,7 @@ Scripts:
 This is the path from a small trainable net to a checkpoint you can load for inference.
 
 1. Install the package into the environment that will train (`pip install -e .`). Use one device for the whole run: `cuda` if you have it, otherwise `cpu`. `loader_kwargs` turns on pinned memory and workers only for CUDA. Move each batch with `non_blocking=True` when `pin_memory` is set.
-2. Build the model small. Register linear and convolution layers in forward order, and flatten with `torch.flatten` so a later split can change the width. Roll the dice on a few batches before the first epoch (`roll_dice`). That search is only cheap while the net is narrow.
+2. Build the model small. Register linear and convolution layers in forward order, and flatten with `torch.flatten` so a later split can change the width. Optionally call `roll_dice` on a few batches before the first epoch. That search is only cheap while the net is narrow. The December 2026 `split` arm reached the same accuracy without it.
 3. Train one epoch. After each `backward`, and before `zero_grad`, call `accumulate_gradients`. At the end of the epoch call `gradients_average` with the number of samples you actually saw.
 4. Call `split_neurons` (or `split_ffn_neurons` for a transformer) and keep the optimizer it returns. The next epoch's `step` uses the grown parameters and the copied Adam or SGD moments. Do this between epochs, not mid-batch.
 5. Watch the printed widths. If nothing grows, lower `cutoffadd`. If it grows too fast, raise it. Leave `cutoffrem` at `1` until you have a reason to delete neurons. Deleting changes the function. The default `±1e-3` bias nudge does not, beyond a small nonlinearity error.
@@ -280,7 +278,7 @@ Every test run beat its control. At 100 rolls the search itself spent over a min
 
 Write-up and table: [`Research/Unlimited Time Trial`](Research/Unlimited%20Time%20Trial/README.md).
 
-`examples/cifar10_limited_trial.py` repeats both protocols as a three-arm study (`dice_split`, `split`, and a control built at the `dice_split` width). `MODE=timed` is the 7-minute budget. `MODE=untimed` trains until test accuracy peaks, then for twice as many epochs as it took to get there, with `MAX_EPOCHS` as a cap. The JSON and a per-epoch checkpoint are written as it goes, so a restart resumes the unfinished run.
+`examples/cifar10_limited_trial.py` repeats both protocols as a three-arm study (`dice_split`, `split`, and a control built at the `dice_split` width). `MODE=timed` is the 7-minute budget. `MODE=untimed` trains until test accuracy peaks, then for twice as many epochs as it took to get there, with `MAX_EPOCHS` as a cap. The JSON and a per-epoch checkpoint are written as it goes, so a restart resumes the unfinished run. The December 2026 runs are in [CIFAR-10, December 2026](#cifar-10-december-2026).
 
 The unlimited-time notes are also where accumulation switched from signed gradients to magnitudes. Signed values cancelled, the histogram was not the log-normal the cutoff assumes, and the first layer split far more often than the later ones. Magnitudes fixed that, and the cutoff moved to "mean times `(1 + cutoffadd)`".
 
