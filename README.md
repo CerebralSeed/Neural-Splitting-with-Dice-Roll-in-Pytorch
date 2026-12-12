@@ -48,6 +48,7 @@ A neuron's score is its **bias** gradient (one number per output). Layers withou
 
 - **Split** when the score is above $\mu (1 + \text{cutoffadd})$. Raise `cutoffadd` to split fewer neurons. The magnitudes in a trained layer are roughly log-normal, so the mean sits near the peak and the tail past it is the set still moving.
 - **Remove** when `0 < cutoffrem < 1` and the score is below $\mu (1 - \text{cutoffrem})$. `cutoffrem` of `0` or at least `1` turns removal off. A negative `cutoffrem` instead removes neurons whose bias is below that value. That second rule was experimental and did not help in the original trials.
+- Activation-based deletion is a separate call, [`delete_dead_neurons`](#deleting-dead-neurons). `cutoffrem` is unchanged.
 - The last linear or convolution layer is the output head and is never split.
 - If the model already has more than `max_params` parameters, the call does nothing. One call can still overshoot that budget, because the check happens once and then every neuron that qualifies is split.
 
@@ -261,6 +262,63 @@ On a residual block `x + down(relu(up(x)))` this grows `up` and divides `down`'s
 
 On CUDA, `loader_kwargs` pins host memory and defaults to a few workers. Pass `non_blocking=True` on `.to(device)` so the copy can overlap. On CPU the default is zero workers; both examples accept an explicit worker count, and the smoke script uses two.
 
+## Deleting dead neurons
+
+`cutoffrem` removes neurons whose gradient is small. A unit can also be idle because it never turns on. `delete_dead_neurons` ranks hidden units by their activations and deletes a fraction of the deadest ones in each eligible layer. Deletion changes the function: that neuron's outgoing contribution is gone. A ReLU that was already outputting zero does not move the function, because it was adding nothing.
+
+The deadness rule depends on the activation. `splitnn.deadness_rule` states each one.
+
+- **ReLU** is dead when the output is off (at or below `zero_tol`). A smaller mean breaks the tie.
+- **ReLU6** is dead on either clamp, `0` or `6`. The zero clamp is removed first.
+- **LeakyReLU, PReLU, ELU** (and CELU, SELU) are idle while the output stays non-positive.
+- **GELU, SiLU, Swish, Mish** (and Hardswish, Softplus) have no hard off switch. The smallest absolute activations go. `near_tol` (default `1e-3`) decides "near zero".
+- **Sigmoid** is dead near `0` or `1`. Time spent near `0`, the off state, goes first.
+- **Tanh** is the other way around: a value near zero is healthy, and the rails near ±1 are dead. The negative rail goes first.
+- **No activation** falls back to the smallest mean absolute output.
+
+`ActivationTracker` keeps a few running sums per neuron, not the activations. A convolution reduces `(N, C, H, W)` over the batch and the spatial axes. A linear layer, including a token axis `(N, ..., C)`, reduces everything except the last dimension. CPU and CUDA use the same code; the sums live on the activation's device.
+
+A following `nn.ReLU`, `nn.GELU`, and the other activation modules are detected from the registered layers. `F.relu` and the other functional forms are detected when you pass one example batch. You can also name the kind, pass the activation module, or pass a scorer `(stats) -> scores` where a higher score is deader.
+
+```python
+tracker = splitnn.ActivationTracker(model)
+# F.relu is not a module. Either name it, or pass one batch so the graph can see it:
+# tracker = splitnn.ActivationTracker(model, activations={"fc1": "relu"})
+# tracker = splitnn.ActivationTracker(model, example_inputs=batch)
+
+for x, y in loader:
+    optimizer.zero_grad(set_to_none=True)
+    loss = criterion(model(x), y)
+    loss.backward()
+    optimizer.step()
+
+optimizer = splitnn.delete_dead_neurons(
+    model,
+    tracker,
+    optimizer,
+    percent=10,   # floor(0.10 * width) neurons in each hidden layer
+    min_width=1,  # never delete the last neuron of a layer
+)
+```
+
+`percent=10` of 4 neurons removes nothing, because `floor(0.4)` is 0. `percent=100` leaves `min_width` neurons, and those are the least dead. Ties break toward the lower index.
+
+The last linear or convolution is the output head and is never pruned. Surviving outgoing weights are copied, not divided (a deletion is not a split). A batch-norm sitting on a pruned layer loses those channels, including its running stats. A per-channel PReLU slope is kept with its neuron; one shared slope stays as it is. Adam and SGD moments are index-mapped onto the new shapes, so the next `step` matches the new parameter shapes.
+
+Do this between epochs. The deletion removes the tracker's hooks, because the width changed. The old sums stay readable and still describe the previous width. Build a new tracker if you want fresh statistics.
+
+A skip locks the width on both sides of the add. Pass `example_inputs` (one batch `forward` accepts) to prune only the sites `split_graph` would grow. The residual branch stays put, and a hidden unit that feeds two layers updates both of them. Without `example_inputs`, layers are paired in registration order, which is the same rule as `split_neurons` and is wrong for a fan-out or for a skip that is not the last layer.
+
+```python
+optimizer = splitnn.delete_dead_neurons(
+    model,
+    tracker,
+    optimizer,
+    percent=10,
+    example_inputs=x[:1],
+)
+```
+
 ## Results
 
 These numbers are the original CIFAR-10 trials stored under [`Research/`](Research/README.md). They were not re-run on the modernized code.
@@ -289,13 +347,14 @@ The unlimited-time notes are also where accumulation switched from signed gradie
 - Layers are paired in the order they were registered. That order has to be the order of `forward`. On a transformer, call `split_ffn_neurons` instead of `split_neurons`. It grows the feed-forward hidden size and leaves `d_model` alone.
 - `Conv1d` and `Conv2d` with `groups != 1` cannot be the layer that *receives* a split. `LayerNorm` between splittable layers is rejected. GPT-2's transposed `Conv1D` feed-forward is not an `nn.Linear`. The old file had an unfinished GRU splitter; `split_neurons` never called it, and it is not in this package.
 - The forward pass has to follow the grown widths.
-- Neuron removal changes the function. A pure split does not.
+- Neuron removal changes the function. A pure split does not. `delete_dead_neurons` never prunes the output layer and will not shrink a layer below `min_width`. Pass `example_inputs` when the forward has a skip or a fan-out.
+- Grouped convolutions are not pruned. A `LayerNorm` between two neurons is rejected, the same limit as `split_neurons`.
 - `max_params` is checked once per call.
 - Dice roll scores one initialization at a time on the cached batches. It does not stack the candidates.
 
 ## Layout
 
-- `splitnn/` — the library, including `split_ffn_neurons` for transformers
+- `splitnn/` — the library, including `split_ffn_neurons` for transformers and `dead.py` for activation statistics and percentage deletion
 - `examples/synthetic_smoke.py` — short end-to-end run
 - `examples/image_classifier.py` — MNIST or CIFAR-10
 - `examples/transformer_ffn.py` — split feed-forward neurons, save, keep training

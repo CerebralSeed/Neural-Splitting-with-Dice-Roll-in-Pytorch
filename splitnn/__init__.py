@@ -11,6 +11,10 @@ original neuron. Training can then pull the copies apart. Dice roll is a
 best-of-n search over random initializations, which is cheap while the
 network is still narrow.
 
+``delete_dead_neurons`` is separate. It drops the least-activated hidden
+units, using a deadness rule that depends on the activation, and it does
+change the function. The output layer is left intact.
+
 CPU and CUDA use the same functions. Tensors follow each parameter's device.
 """
 
@@ -19,6 +23,16 @@ from splitnn.attention import (
     accumulate_head_losses,
     adopt_multihead_attention,
     split_attention_heads,
+)
+from splitnn.dead import (
+    ActivationStats,
+    ActivationTracker,
+    Deadness,
+    deadness_rule,
+    delete_dead_neurons,
+    known_activations,
+    rank_deadest,
+    score_deadness,
 )
 from splitnn.dice import roll_dice
 from splitnn.graph import split_graph
@@ -29,15 +43,23 @@ from splitnn.util import count_parameters, layer_sizes, loader_kwargs
 
 __all__ = [
     "DEFAULT_BIAS_NUDGE",
+    "ActivationStats",
+    "ActivationTracker",
+    "Deadness",
     "MultiHeadAttention",
     "accumulate_gradients",
     "accumulate_head_losses",
     "adopt_multihead_attention",
     "count_parameters",
+    "deadness_rule",
+    "delete_dead_neurons",
     "gradients_average",
+    "known_activations",
     "layer_sizes",
     "loader_kwargs",
+    "rank_deadest",
     "roll_dice",
+    "score_deadness",
     "split_attention_heads",
     "split_graph",
     "split_ffn_neurons",
