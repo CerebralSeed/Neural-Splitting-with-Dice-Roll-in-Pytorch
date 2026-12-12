@@ -11,9 +11,10 @@ original neuron. Training can then pull the copies apart. Dice roll is a
 best-of-n search over random initializations, which is cheap while the
 network is still narrow.
 
-``delete_dead_neurons`` is separate. It drops the least-activated hidden
-units, using a deadness rule that depends on the activation, and it does
-change the function. The output layer is left intact.
+Removal is optional and off by default. When ``cutoffrem`` is strictly
+between 0 and 1, the deadest fraction of hidden neurons is deleted from
+activations before the split ranks the survivors. ``delete_dead_neurons``
+is that same deletion on its own. The output layer is left intact.
 
 CPU and CUDA use the same functions. Tensors follow each parameter's device.
 """

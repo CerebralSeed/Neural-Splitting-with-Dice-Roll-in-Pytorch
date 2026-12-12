@@ -39,6 +39,9 @@ from splitnn.split import (
     _bias_offsets,
     _decide_repeats,
     _expand_affine,
+    _removal_fraction,
+    _remove_dead_before_split,
+    _validate_removal,
     _expand_outgoing,
     _module_touched,
     _neuron_scores,
@@ -99,6 +102,8 @@ def split_ffn_neurons(
     bias_nudge: float = DEFAULT_BIAS_NUDGE,
     pair_names: tuple[tuple[str, str], ...] | None = None,
     verbose: int = 0,
+    tracker=None,
+    min_width: int = 1,
 ) -> torch.optim.Optimizer | None:
     """Split hidden units inside transformer feed-forward blocks.
 
@@ -108,10 +113,13 @@ def split_ffn_neurons(
     names. Both modules must be ``nn.Linear``. GPT-2's fused ``Conv1D`` (weight
     stored transposed) is not a ``Linear`` and is not handled here.
 
-    Scores, cutoffs, the ``+eps``/``-eps`` bias nudge, and optimizer-state
-    remapping are the same as :func:`splitnn.split_neurons`. The down projection
-    keeps its output width, so layer-norm, attention, and embeddings are left
-    on their original parameter objects.
+    Scores, the split cutoff, the ``+eps``/``-eps`` bias nudge, and optimizer-state
+    remapping are the same as :func:`splitnn.split_neurons`. ``cutoffrem`` is
+    off unless it is strictly between 0 and 1. Then the deadest fraction of
+    each feed-forward hidden layer is deleted before those hidden units are
+    split, and ``d_model`` stays put. The down projection keeps its output
+    width, so layer-norm, attention, and embeddings are left on their original
+    parameter objects.
 
     Paper: Shen et al., "Staged Training for Transformer Language Models",
     https://arxiv.org/abs/2203.06211
@@ -125,6 +133,9 @@ def split_ffn_neurons(
         raise TypeError("optimizer must be a torch.optim.Optimizer or None")
     if splits < 1:
         raise ValueError(f"splits must be >= 1, got {splits}")
+    fraction = _removal_fraction(cutoffrem)
+    if fraction > 0.0:
+        _validate_removal(model, tracker, min_width)
 
     names = _DEFAULT_PAIRS if pair_names is None else _DEFAULT_PAIRS + tuple(pair_names)
     pairs = _ffn_pairs(model, names)
@@ -144,6 +155,19 @@ def split_ffn_neurons(
             print(f"Max network size reached: {params_before} > {max_params}")
         return optimizer
 
+    if fraction > 0.0:
+        optimizer = _remove_dead_before_split(
+            model,
+            accumulated_grad,
+            optimizer,
+            tracker,
+            fraction,
+            min_width,
+            verbose,
+            ffn_pairs=pairs,
+        )
+        pairs = _ffn_pairs(model, names)
+
     tensors = {name: param.detach().clone() for name, param in model.named_parameters()}
     expansions: dict[str, list] = {name: [] for name in tensors}
     touched: set[str] = set()
@@ -157,13 +181,7 @@ def split_ffn_neurons(
             if verbose:
                 print(f"{up_name}: no accumulated gradient; skipping")
             continue
-        if up.bias is not None:
-            biases = tensors[f"{up_name}.bias"]
-        else:
-            biases = torch.zeros(weight.shape[0], device=weight.device, dtype=weight.dtype)
-        repeats, added, removed = _decide_repeats(
-            scores, biases, splits, float(cutoffadd), float(cutoffrem)
-        )
+        repeats, added, removed = _decide_repeats(scores, splits, float(cutoffadd))
         if added == 0 and removed == 0:
             continue
         old_channels = int(repeats.numel())
@@ -213,6 +231,8 @@ def split_ffn_neurons(
         _replace_module(model, name, rebuilt)
     if optimizer is not None:
         _retarget_optimizer(optimizer, model, old_params, expansions)
+    if fraction > 0.0 and tracker is not None and tracker.active:
+        tracker.close()
     if verbose:
         print(
             f"Parameters: {params_before} -> {count_parameters(model)} "

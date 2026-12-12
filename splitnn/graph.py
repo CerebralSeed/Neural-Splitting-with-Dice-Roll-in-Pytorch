@@ -37,6 +37,9 @@ from splitnn.split import (
     _bias_offsets,
     _decide_repeats,
     _expand_affine,
+    _removal_fraction,
+    _remove_dead_before_split,
+    _validate_removal,
     _expand_batchnorm,
     _expand_outgoing,
     _is_batchnorm,
@@ -226,6 +229,8 @@ def split_graph(
     max_params: int = 12_000_000,
     bias_nudge: float = DEFAULT_BIAS_NUDGE,
     verbose: int = 0,
+    tracker=None,
+    min_width: int = 1,
 ) -> torch.optim.Optimizer | None:
     """Split legal neurons found by tracing ``model`` on ``example_inputs``.
 
@@ -234,9 +239,12 @@ def split_graph(
     output reaches an add, a concatenation, or the model output before another
     convolution or linear contracts it. Those are the skip-connection edges.
 
-    Scores, cutoffs, the bias nudge, and optimizer-state handling match
-    :func:`splitnn.split_neurons`. Every consumer of a split neuron is updated,
-    so a hidden unit that fans out to two linears divides both of them.
+    Scores, the split cutoff, the bias nudge, and optimizer-state handling match
+    :func:`splitnn.split_neurons`. ``cutoffrem`` is off unless it is strictly
+    between 0 and 1, in which case the deadest fraction is deleted from the
+    legal sites before the trace used for the split. Every consumer of a split
+    neuron is updated, so a hidden unit that fans out to two linears divides
+    both of them.
     """
     if not isinstance(accumulated_grad, dict):
         raise TypeError(
@@ -247,12 +255,27 @@ def split_graph(
         raise TypeError("optimizer must be a torch.optim.Optimizer or None")
     if splits < 1:
         raise ValueError(f"splits must be >= 1, got {splits}")
+    fraction = _removal_fraction(cutoffrem)
+    if fraction > 0.0:
+        _validate_removal(model, tracker, min_width)
 
     params_before = count_parameters(model)
     if params_before > max_params:
         if verbose:
             print(f"Max network size reached: {params_before} > {max_params}")
         return optimizer
+
+    if fraction > 0.0:
+        optimizer = _remove_dead_before_split(
+            model,
+            accumulated_grad,
+            optimizer,
+            tracker,
+            fraction,
+            min_width,
+            verbose,
+            example_inputs=example_inputs,
+        )
 
     traced = _trace(model, example_inputs)
     sites = _legal_sites(model, traced)
@@ -275,13 +298,7 @@ def split_graph(
             if verbose:
                 print(f"{name}: no accumulated gradient; skipping")
             continue
-        if module.bias is not None:
-            biases = tensors[f"{name}.bias"]
-        else:
-            biases = torch.zeros(weight.shape[0], device=weight.device, dtype=weight.dtype)
-        repeats, added, removed = _decide_repeats(
-            scores, biases, splits, float(cutoffadd), float(cutoffrem)
-        )
+        repeats, added, removed = _decide_repeats(scores, splits, float(cutoffadd))
         if added == 0 and removed == 0:
             continue
         old_channels = int(repeats.numel())
@@ -350,6 +367,8 @@ def split_graph(
         _replace_module(model, module_name, rebuilt)
     if optimizer is not None:
         _retarget_optimizer(optimizer, model, old_params, expansions)
+    if fraction > 0.0 and tracker is not None and tracker.active:
+        tracker.close()
     if verbose:
         print(
             f"Parameters: {params_before} -> {count_parameters(model)} "

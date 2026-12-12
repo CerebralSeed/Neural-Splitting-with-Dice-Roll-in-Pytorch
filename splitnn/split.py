@@ -21,16 +21,19 @@ copies are no longer interchangeable and later steps can pull them apart.
 Pass ``bias_nudge=0`` to clone the bias exactly.
 
 Which neurons split is decided per layer from the accumulated absolute bias
-gradient. With mean score ``mu``:
+gradient. With mean score ``mu``, a neuron splits when its score is above
+``mu * (1 + cutoffadd)``.
 
-* split when score > mu * (1 + cutoffadd)
-* if 0 < cutoffrem < 1, remove when score < mu * (1 - cutoffrem)
-* if cutoffrem < 0, remove when bias < cutoffrem (experimental)
-* cutoffrem == 0 or cutoffrem >= 1 removes nothing
+Removal is optional and off by default. ``cutoffrem`` of ``0`` or at least
+``1`` (the default) deletes nothing. A value strictly between those is the
+fraction of the deadest neurons to delete, scored from activations, and that
+deletion finishes before the split looks at the survivors. The old gradient
+cutoff and the negative-bias rule are gone. Pass the
+:class:`splitnn.ActivationTracker` that watched the forwards.
 
 Removing a neuron drops its contribution and does change the function.
-The output layer is never split. Layers are paired in registration order,
-which has to be the order data flows through ``forward``.
+The output layer is never split or deleted. Layers are paired in registration
+order, which has to be the order data flows through ``forward``.
 """
 
 from __future__ import annotations
@@ -120,36 +123,21 @@ def _bias_offsets(repeats: torch.Tensor, nudge: float) -> torch.Tensor:
 
 def _decide_repeats(
     scores: torch.Tensor,
-    biases: torch.Tensor,
     splits: int,
     cutoff_add: float,
-    cutoff_rem: float,
 ) -> tuple[torch.Tensor, int, int]:
-    """How many copies of each neuron to keep. 0 drops it, ``splits + 1`` clones it.
+    """How many copies of each neuron to keep. ``splits + 1`` clones it.
 
-    Decisions use the original scores, so a neuron is never both removed and
-    split. The 2021 loop applied both tests to a shifting index and could edit
-    the neighbor when the two cutoffs overlapped.
+    Removal is not decided here. Dead neurons are deleted in an earlier pass,
+    and these scores already belong to the neurons that survived it.
     """
     count = scores.numel()
     mean = scores.mean()
-    if cutoff_rem < 0:
-        remove = biases.reshape(-1) < cutoff_rem
-    elif 0.0 < cutoff_rem < 1.0:
-        remove = scores < mean * (1.0 - cutoff_rem)
-    else:
-        remove = torch.zeros(count, dtype=torch.bool, device=scores.device)
-    split_mask = (scores > mean * (1.0 + cutoff_add)) & ~remove
+    split_mask = scores > mean * (1.0 + cutoff_add)
     repeats = torch.ones(count, dtype=torch.long, device=scores.device)
-    repeats = repeats.masked_fill(remove, 0)
     repeats = repeats.masked_fill(split_mask, splits + 1)
-    if int(repeats.sum().item()) == 0:
-        # Keep the strongest neuron rather than deleting the whole layer.
-        keep = int(torch.argmax(scores).item())
-        repeats[keep] = 1
     added = int((repeats - 1).clamp(min=0).sum().item())
-    removed = int((repeats == 0).sum().item())
-    return repeats, added, removed
+    return repeats, added, 0
 
 
 def _divide_along(weight: torch.Tensor, dim: int, divisors: torch.Tensor) -> torch.Tensor:
@@ -286,6 +274,29 @@ def _expand_batchnorm(
             _assign(buffers, key, select.apply(buffers[key]), touched)
 
 
+def _expand_prelu(
+    tensors: dict[str, torch.Tensor],
+    expansions: dict[str, list],
+    touched: set[str],
+    name: str,
+    module: nn.PReLU,
+    index: torch.Tensor,
+    old_channels: int,
+) -> None:
+    """Keep a shared slope, or index-select a per-channel slope with its neuron."""
+    key = f"{name}.weight"
+    weight = tensors[key]
+    if weight.numel() == 1:
+        return
+    if weight.numel() != old_channels:
+        raise ValueError(
+            f"{name} has {weight.numel()} PReLU slopes but the layer has {old_channels} outputs"
+        )
+    select = _Select(0, index)
+    _assign(tensors, key, select.apply(weight), touched)
+    expansions[key].append(select)
+
+
 def _expand_between(
     between: list[tuple[str, nn.Module]],
     tensors: dict[str, torch.Tensor],
@@ -301,6 +312,9 @@ def _expand_between(
                 tensors, buffers, expansions, touched, name, module, index, old_channels
             )
             continue
+        if isinstance(module, nn.PReLU):
+            _expand_prelu(tensors, expansions, touched, name, module, index, old_channels)
+            continue
         has_parameters = next(module.parameters(recurse=False), None) is not None
         has_buffers = next(module.buffers(recurse=False), None) is not None
         has_state = has_parameters or has_buffers
@@ -308,7 +322,7 @@ def _expand_between(
             raise NotImplementedError(
                 f"Cannot split through {name} ({type(module).__name__}). "
                 "Supported layers between neurons are parameter-free "
-                "(ReLU, Dropout, Pool, Flatten) and BatchNorm."
+                "(ReLU, Dropout, Pool, Flatten), BatchNorm, and PReLU."
             )
 
 
@@ -429,6 +443,16 @@ def _rebuild_conv(module: nn.Module, name: str, tensors: dict[str, torch.Tensor]
     return new
 
 
+def _rebuild_prelu(module: nn.PReLU, name: str, tensors: dict[str, torch.Tensor]) -> nn.PReLU:
+    weight = tensors[f"{name}.weight"]
+    new = nn.PReLU(num_parameters=int(weight.numel())).to(device=weight.device, dtype=weight.dtype)
+    with torch.no_grad():
+        new.weight.copy_(weight)
+        new.weight.requires_grad_(module.weight.requires_grad)
+    new.train(module.training)
+    return new
+
+
 def _rebuild_batchnorm(module: nn.Module, name: str, tensors: dict[str, torch.Tensor], buffers: dict[str, torch.Tensor]) -> nn.Module:
     if module.affine:
         num_features = tensors[f"{name}.weight"].shape[0]
@@ -532,6 +556,75 @@ def _retarget_optimizer(
         group["params"] = [identity.get(id(param), param) for param in group["params"]]
 
 
+def _removal_fraction(cutoffrem: float) -> float:
+    """Fraction of dead neurons to delete. ``0`` means removal is off.
+
+    ``0`` and every value ``>= 1`` are off, which is the historical switch
+    (the default is ``1``). A value in ``(0, 1)`` is the fraction of the
+    deadest neurons. Negative values used to compare against the bias; that
+    rule is gone.
+    """
+    if isinstance(cutoffrem, bool) or not isinstance(cutoffrem, (int, float)):
+        raise TypeError(f"cutoffrem must be a real number, got {cutoffrem!r}")
+    value = float(cutoffrem)
+    if value < 0.0:
+        raise ValueError(
+            "cutoffrem no longer removes neurons by comparing their bias with a "
+            "negative threshold. Pass a fraction between 0 and 1 to delete that "
+            "portion of the deadest neurons by activation before the split, or "
+            "pass 0 or a value >= 1 to leave removal off."
+        )
+    if value == 0.0 or value >= 1.0:
+        return 0.0
+    return value
+
+
+def _validate_removal(model: nn.Module, tracker, min_width: int) -> None:
+    from splitnn.dead import ActivationTracker, _check_min_width
+
+    _check_min_width(min_width)
+    if not isinstance(tracker, ActivationTracker):
+        raise TypeError(
+            "cutoffrem deletes the deadest neurons before the split. Pass "
+            "tracker=ActivationTracker(model) after the forwards that should "
+            "score them. cutoffrem of 0 or >= 1 leaves removal off and does "
+            "not need a tracker."
+        )
+    if id(model) != tracker._model_id:
+        raise ValueError("tracker was built for a different model")
+
+
+def _remove_dead_before_split(
+    model: nn.Module,
+    accumulated_grad: dict[str, torch.Tensor],
+    optimizer: torch.optim.Optimizer | None,
+    tracker,
+    fraction: float,
+    min_width: int,
+    verbose: int,
+    example_inputs=None,
+    ffn_pairs=None,
+) -> torch.optim.Optimizer | None:
+    """Delete dead neurons, then remap ``accumulated_grad`` onto the survivors.
+
+    The split that follows reads those remapped scores, so a neuron removed
+    here is not a candidate for splitting.
+    """
+    from splitnn.dead import remove_before_split
+
+    return remove_before_split(
+        model,
+        tracker,
+        optimizer,
+        accumulated_grad,
+        fraction=fraction,
+        min_width=min_width,
+        example_inputs=example_inputs,
+        ffn_pairs=ffn_pairs,
+        verbose=verbose,
+    )
+
+
 def split_neurons(
     model: nn.Module,
     accumulated_grad: dict[str, torch.Tensor],
@@ -542,6 +635,8 @@ def split_neurons(
     max_params: int = 12_000_000,
     bias_nudge: float = DEFAULT_BIAS_NUDGE,
     verbose: int = 0,
+    tracker=None,
+    min_width: int = 1,
 ) -> torch.optim.Optimizer | None:
     """Split high-scoring neurons and, when given, retarget ``optimizer``.
 
@@ -568,9 +663,18 @@ def split_neurons(
         Split neurons whose score exceeds ``mean * (1 + cutoffadd)``. Higher
         values split fewer neurons. If nothing grows, lower it.
     cutoffrem:
-        ``0`` or ``>= 1`` disables removal. Between those, neurons below
-        ``mean * (1 - cutoffrem)`` are removed. Negative values instead remove
-        neurons whose bias is below ``cutoffrem``.
+        Optional removal, off by default. ``0`` or ``>= 1`` (the default is
+        ``1``) deletes nothing, then the split runs as usual. A value strictly
+        between ``0`` and ``1`` is the fraction of the deadest neurons to
+        delete, using the activation rule from ``tracker``. That deletion
+        finishes, and the accumulated gradients are index-mapped onto the
+        survivors, before any neuron is split. Negative values are rejected.
+    tracker:
+        :class:`splitnn.ActivationTracker` for this ``model``. Required when
+        ``cutoffrem`` asks for a deletion. Ignored when removal is off.
+    min_width:
+        Smallest width a layer may have after the deletion that runs before
+        the split. Used only when removal is on. Must be at least ``1``.
     max_params:
         If the model already has more parameters than this, do nothing. One
         call can still overshoot: the check happens once, then every neuron
@@ -599,12 +703,26 @@ def split_neurons(
         raise TypeError("optimizer must be a torch.optim.Optimizer or None")
     if splits < 1:
         raise ValueError(f"splits must be >= 1, got {splits}")
+    fraction = _removal_fraction(cutoffrem)
+    if fraction > 0.0:
+        _validate_removal(model, tracker, min_width)
 
     params_before = count_parameters(model)
     if params_before > max_params:
         if verbose:
             print(f"Max network size reached: {params_before} > {max_params}")
         return optimizer
+
+    if fraction > 0.0:
+        optimizer = _remove_dead_before_split(
+            model,
+            accumulated_grad,
+            optimizer,
+            tracker,
+            fraction,
+            min_width,
+            verbose,
+        )
 
     leaves = _leaves(model)
     splittable = [
@@ -632,13 +750,7 @@ def split_neurons(
             if verbose:
                 print(f"{name}: no accumulated gradient; skipping")
             continue
-        if module.bias is not None:
-            biases = tensors[f"{name}.bias"]
-        else:
-            biases = torch.zeros(weight.shape[0], device=weight.device, dtype=weight.dtype)
-        repeats, added, removed = _decide_repeats(
-            scores, biases, splits, float(cutoffadd), float(cutoffrem)
-        )
+        repeats, added, removed = _decide_repeats(scores, splits, float(cutoffadd))
         if added == 0 and removed == 0:
             continue
 
@@ -701,6 +813,8 @@ def split_neurons(
             rebuilt = _rebuild_conv(module, name, tensors)
         elif _is_batchnorm(module):
             rebuilt = _rebuild_batchnorm(module, name, tensors, buffers)
+        elif isinstance(module, nn.PReLU):
+            rebuilt = _rebuild_prelu(module, name, tensors)
         else:
             raise RuntimeError(f"No rebuild rule for touched module {name}")
         replacements.append((name, rebuilt))
@@ -708,6 +822,8 @@ def split_neurons(
         _replace_module(model, name, rebuilt)
     if optimizer is not None:
         _retarget_optimizer(optimizer, model, old_params, expansions)
+    if fraction > 0.0 and tracker is not None and tracker.active:
+        tracker.close()
     if verbose:
         print(
             f"Parameters: {params_before} -> {count_parameters(model)} "

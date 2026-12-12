@@ -18,6 +18,8 @@ from splitnn import (
     known_activations,
     rank_deadest,
     score_deadness,
+    split_ffn_neurons,
+    split_graph,
 )
 from splitnn.dead import Deadness
 
@@ -1023,6 +1025,76 @@ def test_grouped_source_is_skipped_and_grouped_destination_is_rejected() -> None
         delete_dead_neurons(destination, dest_tracker, percent=50)
     assert destination.conv1.out_channels == 4
     assert destination.conv2.in_channels == 4
+
+
+def test_split_graph_deletes_dead_neurons_before_splitting() -> None:
+    class Res(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.up = nn.Linear(4, 4)
+            self.act = nn.ReLU()
+            self.down = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.down(self.act(self.up(x)))
+
+    model = Res()
+    with torch.no_grad():
+        model.up.weight.zero_()
+        model.up.bias.copy_(torch.tensor([-5.0, 2.0, -4.0, 1.0]))
+    tracker = ActivationTracker(model)
+    inputs = torch.randn(3, 4)
+    model(inputs)
+    split_graph(
+        model,
+        inputs[:1],
+        {"up.bias": torch.tensor([100.0, 50.0, 0.01, 0.01])},
+        optimizer=None,
+        splits=1,
+        cutoffadd=0.5,
+        cutoffrem=0.5,
+        bias_nudge=0.0,
+        tracker=tracker,
+    )
+    assert torch.equal(model.up.bias, torch.tensor([2.0, 2.0, 1.0]))
+    assert model.down.in_features == 3
+    assert model.down.out_features == 4
+    assert torch.isfinite(model(inputs)).all()
+
+
+def test_split_ffn_deletes_dead_hidden_units_before_splitting() -> None:
+    class Block(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.up = nn.Linear(4, 4)
+            self.act = nn.GELU()
+            self.down = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.down(self.act(self.up(x)))
+
+    model = Block()
+    with torch.no_grad():
+        model.up.weight.zero_()
+        model.up.bias.copy_(torch.tensor([-30.0, 2.0, -20.0, 3.0]))
+    tracker = ActivationTracker(model)
+    inputs = torch.randn(3, 4)
+    model(inputs)
+    split_ffn_neurons(
+        model,
+        {"up.bias": torch.tensor([100.0, 80.0, 0.01, 0.01])},
+        optimizer=None,
+        splits=1,
+        cutoffadd=0.5,
+        cutoffrem=0.5,
+        bias_nudge=0.0,
+        pair_names=(("up", "down"),),
+        tracker=tracker,
+    )
+    assert torch.equal(model.up.bias, torch.tensor([2.0, 2.0, 3.0]))
+    assert model.down.in_features == 3
+    assert model.down.out_features == 4
+    assert torch.isfinite(model(inputs)).all()
 
 
 def test_layernorm_between_neurons_is_rejected_without_editing() -> None:

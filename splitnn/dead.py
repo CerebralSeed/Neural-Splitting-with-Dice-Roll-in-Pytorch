@@ -6,11 +6,11 @@
 """Delete the deadest hidden neurons, scored from their activations.
 
 Splitting copies a neuron and rescales its outgoing weights so the function
-stays the same. Deletion does the opposite: the neuron's contribution is
-dropped. ``cutoffrem`` still does that from gradient magnitudes.
-:func:`delete_dead_neurons` does it from how often the neuron actually
-activates, because a unit that never turns on is a different fact from a unit
-whose bias gradient is small.
+stays the same. Deletion drops a neuron's contribution. It is optional.
+``cutoffrem`` of ``0`` or at least ``1`` (the default on the split functions)
+deletes nothing. A fraction between those values deletes that portion of the
+deadest neurons, and the deletion finishes before the split ranks whoever is
+left. :func:`delete_dead_neurons` is the same pass on its own.
 
 What "dead" means depends on the activation. :func:`deadness_rule` is the
 short form of each rule. Higher keys are deader. Ties break toward the lower
@@ -61,10 +61,9 @@ from splitnn.graph import _legal_sites, _trace
 from splitnn.split import (
     _BATCHNORM,
     _CONV,
-    _Select,
-    _assign,
     _expand_affine,
     _expand_batchnorm,
+    _expand_between,
     _expand_outgoing,
     _is_batchnorm,
     _leaves,
@@ -72,6 +71,7 @@ from splitnn.split import (
     _rebuild_batchnorm,
     _rebuild_conv,
     _rebuild_linear,
+    _rebuild_prelu,
     _replace_module,
     _retarget_optimizer,
 )
@@ -1146,74 +1146,6 @@ def _plan_repeats(
     return repeats, count
 
 
-def _expand_prelu(
-    tensors: dict[str, torch.Tensor],
-    expansions: dict[str, list],
-    touched: set[str],
-    name: str,
-    module: nn.PReLU,
-    index: torch.Tensor,
-    old_channels: int,
-) -> None:
-    """Keep a shared slope, or index-select a per-channel slope with its neuron."""
-    key = f"{name}.weight"
-    weight = tensors[key]
-    if weight.numel() == 1:
-        return
-    if weight.numel() != old_channels:
-        raise ValueError(
-            f"{name} has {weight.numel()} PReLU slopes but the pruned layer has {old_channels} outputs"
-        )
-    select = _Select(0, index)
-    _assign(tensors, key, select.apply(weight), touched)
-    expansions[key].append(select)
-
-
-def _expand_gap(
-    between: list[tuple[str, nn.Module]],
-    tensors: dict[str, torch.Tensor],
-    buffers: dict[str, torch.Tensor],
-    expansions: dict[str, list],
-    touched: set[str],
-    index: torch.Tensor,
-    old_channels: int,
-) -> None:
-    """Update modules that sit on a pruned layer's output and do not mix neurons.
-
-    Batch-norm channels and a per-channel PReLU slope follow the kept neurons.
-    A PReLU with one shared slope is width-free and stays as it is. Anything
-    else with parameters (LayerNorm, for example) is rejected, matching
-    :func:`splitnn.split_neurons`.
-    """
-    for name, module in between:
-        if _is_batchnorm(module):
-            _expand_batchnorm(
-                tensors, buffers, expansions, touched, name, module, index, old_channels
-            )
-            continue
-        if isinstance(module, nn.PReLU):
-            _expand_prelu(tensors, expansions, touched, name, module, index, old_channels)
-            continue
-        has_parameters = next(module.parameters(recurse=False), None) is not None
-        has_buffers = next(module.buffers(recurse=False), None) is not None
-        if has_parameters or has_buffers:
-            raise NotImplementedError(
-                f"Cannot delete neurons through {name} ({type(module).__name__}). "
-                "Supported layers between neurons are parameter-free activations, "
-                "Dropout, Pool, Flatten, BatchNorm, and PReLU."
-            )
-
-
-def _rebuild_prelu(module: nn.PReLU, name: str, tensors: dict[str, torch.Tensor]) -> nn.PReLU:
-    weight = tensors[f"{name}.weight"]
-    new = nn.PReLU(num_parameters=int(weight.numel())).to(device=weight.device, dtype=weight.dtype)
-    with torch.no_grad():
-        new.weight.copy_(weight)
-        new.weight.requires_grad_(module.weight.requires_grad)
-    new.train(module.training)
-    return new
-
-
 def _apply_kept(
     tensors: dict[str, torch.Tensor],
     buffers: dict[str, torch.Tensor],
@@ -1243,7 +1175,7 @@ def _apply_kept(
     offsets = torch.zeros(int(index.numel()), device=repeats.device)
     _expand_affine(tensors, expansions, touched, name, module, index, offsets)
     if between is not None:
-        _expand_gap(between, tensors, buffers, expansions, touched, index, old_channels)
+        _expand_between(between, tensors, buffers, expansions, touched, index, old_channels)
         if destination is None or destination_name is None:
             raise RuntimeError(f"Internal error: {name} has no following layer")
         _expand_outgoing(
@@ -1346,7 +1278,7 @@ def _delete_sequential(
     fraction: float,
     min_width: int,
     verbose: int,
-) -> torch.optim.Optimizer | None:
+) -> tuple[torch.optim.Optimizer | None, dict[str, list] | None]:
     leaves = _leaves(model)
     splittable = [
         index
@@ -1358,7 +1290,7 @@ def _delete_sequential(
     if len(splittable) < 2:
         if verbose:
             print("No hidden layer to prune (the output layer is left as it is).")
-        return optimizer
+        return optimizer, None
 
     planned: list[tuple[int, torch.Tensor, int]] = []
     for position, leaf_index in enumerate(splittable[:-1]):
@@ -1378,7 +1310,7 @@ def _delete_sequential(
                 "No dead neurons removed. A layer with no statistics, a fraction that "
                 "rounds down to zero, or a layer already at min_width is left as it is."
             )
-        return optimizer
+        return optimizer, None
 
     params_before = count_parameters(model)
     tensors, buffers, expansions, old_params = _begin(model)
@@ -1408,7 +1340,7 @@ def _delete_sequential(
                 f"({int(repeats.numel())} -> {int((repeats > 0).sum().item())}) "
                 f"[{tracker.kind(name)}]"
             )
-    return _commit(
+    optimizer = _commit(
         model,
         tracker,
         optimizer,
@@ -1421,6 +1353,7 @@ def _delete_sequential(
         removed_total,
         verbose,
     )
+    return optimizer, expansions
 
 
 def _delete_graph(
@@ -1431,7 +1364,7 @@ def _delete_graph(
     fraction: float,
     min_width: int,
     verbose: int,
-) -> torch.optim.Optimizer | None:
+) -> tuple[torch.optim.Optimizer | None, dict[str, list] | None]:
     try:
         traced = _trace(model, example_inputs)
     except RuntimeError as exc:
@@ -1463,7 +1396,7 @@ def _delete_graph(
                 "No legal neuron pruned. Skips, fan-ins that are not contractions, "
                 "and the output layer keep their width."
             )
-        return optimizer
+        return optimizer, None
 
     params_before = count_parameters(model)
     tensors, buffers, expansions, old_params = _begin(model)
@@ -1489,7 +1422,7 @@ def _delete_graph(
                 f"({int(repeats.numel())} -> {int((repeats > 0).sum().item())}) "
                 f"[{tracker.kind(name)}] into {', '.join(uses.consumers)}"
             )
-    return _commit(
+    optimizer = _commit(
         model,
         tracker,
         optimizer,
@@ -1502,6 +1435,130 @@ def _delete_graph(
         removed_total,
         verbose,
     )
+    return optimizer, expansions
+
+
+def _delete_ffn(
+    model: nn.Module,
+    tracker: ActivationTracker,
+    optimizer: torch.optim.Optimizer | None,
+    pairs,
+    fraction: float,
+    min_width: int,
+    verbose: int,
+) -> tuple[torch.optim.Optimizer | None, dict[str, list] | None]:
+    """Delete dead hidden units inside feed-forward pairs. ``d_model`` stays put."""
+    planned = []
+    for up_name, up, down_name, down in pairs:
+        decision = _plan_repeats(tracker, up_name, up, fraction, min_width)
+        if decision is None:
+            continue
+        repeats, removed = decision
+        planned.append((up_name, up, down_name, down, repeats, removed))
+    if not planned:
+        if verbose:
+            print("No feed-forward neurons removed before the split.")
+        return optimizer, None
+
+    params_before = count_parameters(model)
+    tensors, buffers, expansions, old_params = _begin(model)
+    touched: set[str] = set()
+    removed_total = 0
+    for up_name, up, down_name, down, repeats, removed in planned:
+        _apply_kept(
+            tensors,
+            buffers,
+            expansions,
+            touched,
+            up_name,
+            up,
+            repeats,
+            between=[],
+            destination=down,
+            destination_name=down_name,
+        )
+        removed_total += removed
+        if verbose:
+            print(
+                f"{up_name}: -{removed} hidden neurons "
+                f"({int(repeats.numel())} -> {int((repeats > 0).sum().item())}) "
+                f"before the split, {down_name} still outputs {down.out_features}"
+            )
+    optimizer = _commit(
+        model,
+        tracker,
+        optimizer,
+        tensors,
+        buffers,
+        expansions,
+        touched,
+        old_params,
+        params_before,
+        removed_total,
+        verbose,
+    )
+    return optimizer, expansions
+
+
+def _remap_accumulated(
+    accumulated: dict[str, torch.Tensor],
+    expansions: dict[str, list],
+    old_shapes: dict[str, tuple[int, ...]],
+) -> None:
+    """Index-map gradient totals onto the neurons that survived deletion.
+
+    The split reads these tensors next. A removed neuron's score is gone, so
+    it cannot be chosen for a copy.
+    """
+    for name, old_shape in old_shapes.items():
+        steps = expansions.get(name) or []
+        if not steps:
+            continue
+        tensor = accumulated.get(name)
+        if tensor is None:
+            continue
+        if tuple(tensor.shape) != tuple(old_shape):
+            raise ValueError(
+                f"Accumulated gradient for {name} has shape {tuple(tensor.shape)}, "
+                f"but {name} was {tuple(old_shape)} before removal."
+            )
+        out = tensor.detach()
+        for step in steps:
+            out = step.apply(out)
+        accumulated[name] = out
+
+
+def remove_before_split(
+    model: nn.Module,
+    tracker: ActivationTracker,
+    optimizer: torch.optim.Optimizer | None,
+    accumulated_grad: dict[str, torch.Tensor],
+    *,
+    fraction: float,
+    min_width: int,
+    example_inputs=None,
+    ffn_pairs=None,
+    verbose: int = 0,
+) -> torch.optim.Optimizer | None:
+    """Delete dead neurons, then align ``accumulated_grad`` with the new widths."""
+    if verbose:
+        print("Deleting dead neurons before the split.")
+    old_shapes = {name: tuple(param.shape) for name, param in model.named_parameters()}
+    if ffn_pairs is not None:
+        optimizer, expansions = _delete_ffn(
+            model, tracker, optimizer, ffn_pairs, fraction, min_width, verbose
+        )
+    elif example_inputs is not None:
+        optimizer, expansions = _delete_graph(
+            model, tracker, optimizer, example_inputs, fraction, min_width, verbose
+        )
+    else:
+        optimizer, expansions = _delete_sequential(
+            model, tracker, optimizer, fraction, min_width, verbose
+        )
+    if expansions:
+        _remap_accumulated(accumulated_grad, expansions, old_shapes)
+    return optimizer
 
 
 def delete_dead_neurons(
@@ -1578,7 +1635,11 @@ def delete_dead_neurons(
     portion = _resolve_fraction(fraction, percent)
     width_floor = _check_min_width(min_width)
     if example_inputs is None:
-        return _delete_sequential(model, tracker, optimizer, portion, width_floor, verbose)
-    return _delete_graph(
-        model, tracker, optimizer, example_inputs, portion, width_floor, verbose
-    )
+        optimizer, _expansions = _delete_sequential(
+            model, tracker, optimizer, portion, width_floor, verbose
+        )
+    else:
+        optimizer, _expansions = _delete_graph(
+            model, tracker, optimizer, example_inputs, portion, width_floor, verbose
+        )
+    return optimizer

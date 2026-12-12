@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch import nn
 
-from splitnn import split_neurons
+from splitnn import ActivationTracker, split_neurons
 from splitnn.split import _bias_offsets
 
 
@@ -316,41 +316,67 @@ def test_sequential_split_preserves_output() -> None:
     _assert_close(before, model(inputs))
 
 
-def test_remove_and_split_apply_even_when_width_is_unchanged() -> None:
-    model = nn.Sequential(nn.Linear(3, 2), nn.ReLU(), nn.Linear(2, 1))
+def test_removal_runs_before_the_split() -> None:
+    model = nn.Sequential(nn.Linear(3, 4), nn.ReLU(), nn.Linear(4, 1))
     with torch.no_grad():
-        model[0].weight.copy_(torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
-        model[0].bias.zero_()
-        original_out = model[2].weight.detach().clone()
-    # score 100 splits (above 1.5 * mean); score 0 is removed (below 0.5 * mean).
+        model[0].weight.zero_()
+        model[0].bias.copy_(torch.tensor([-8.0, 3.0, -6.0, 1.0]))
+        model[2].weight.copy_(torch.tensor([[10.0, 20.0, 30.0, 40.0]]))
+    tracker = ActivationTracker(model)
+    model(torch.randn(4, 3))
+    # Neuron 0 is dead and has the largest gradient. Deletion removes it
+    # before the split, so the copy is made from the surviving hot neuron.
     split_neurons(
         model,
-        {"0.bias": torch.tensor([100.0, 0.0])},
+        {"0.bias": torch.tensor([100.0, 80.0, 0.01, 0.01])},
         optimizer=None,
         splits=1,
         cutoffadd=0.5,
         cutoffrem=0.5,
+        bias_nudge=0.0,
+        tracker=tracker,
     )
-    assert model[0].out_features == 2
-    assert torch.allclose(model[0].weight, torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
-    assert torch.allclose(model[2].weight.sum(dim=1), original_out[:, 0])
+    assert model[0].out_features == 3
+    assert torch.equal(model[0].bias, torch.tensor([3.0, 3.0, 1.0]))
+    assert torch.allclose(model[2].weight, torch.tensor([[10.0, 10.0, 40.0]]))
+    assert not tracker.active
 
 
-def test_negative_cutoff_removes_low_biases() -> None:
-    torch.manual_seed(0)
-    model = MLP()
+def test_default_cutoffrem_does_not_delete_dead_neurons() -> None:
+    model = nn.Sequential(nn.Linear(3, 4), nn.ReLU(), nn.Linear(4, 1))
     with torch.no_grad():
-        model.fc1.bias.copy_(torch.tensor([1.0, -2.0, 0.5, -3.0]))
+        model[0].weight.zero_()
+        model[0].bias.copy_(torch.tensor([-8.0, 3.0, -6.0, 1.0]))
     split_neurons(
         model,
-        {"fc1.bias": torch.ones(4)},
+        {"0.bias": torch.tensor([100.0, 0.01, 0.01, 0.01])},
         optimizer=None,
         splits=1,
-        cutoffadd=1e9,
-        cutoffrem=-0.1,
+        cutoffadd=0.5,
+        bias_nudge=0.0,
     )
-    assert torch.allclose(model.fc1.bias.detach(), torch.tensor([1.0, 0.5]))
-    assert torch.isfinite(model(torch.randn(3, 8))).all()
+    assert model[0].out_features == 5
+    assert torch.equal(model[0].bias[:2], torch.tensor([-8.0, -8.0]))
+
+
+def test_negative_cutoff_is_rejected() -> None:
+    model = MLP()
+    with pytest.raises(ValueError, match="bias"):
+        split_neurons(
+            model,
+            {"fc1.bias": torch.ones(4)},
+            optimizer=None,
+            cutoffrem=-0.1,
+        )
+    assert model.fc1.out_features == 4
+    with pytest.raises(TypeError, match="tracker"):
+        split_neurons(
+            model,
+            {"fc1.bias": torch.ones(4)},
+            optimizer=None,
+            cutoffrem=0.25,
+        )
+    assert model.fc1.out_features == 4
 
 
 def test_grouped_convolution_is_rejected_without_editing_the_model() -> None:

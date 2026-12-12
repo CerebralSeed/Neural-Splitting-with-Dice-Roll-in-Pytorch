@@ -47,8 +47,7 @@ After `backward`, `accumulate_gradients` adds `|gradient|` into a dict keyed by 
 A neuron's score is its **bias** gradient (one number per output). Layers without a bias use the mean absolute weight gradient of that output instead. Let $\mu$ be the mean score in the layer.
 
 - **Split** when the score is above $\mu (1 + \text{cutoffadd})$. Raise `cutoffadd` to split fewer neurons. The magnitudes in a trained layer are roughly log-normal, so the mean sits near the peak and the tail past it is the set still moving.
-- **Remove** when `0 < cutoffrem < 1` and the score is below $\mu (1 - \text{cutoffrem})$. `cutoffrem` of `0` or at least `1` turns removal off. A negative `cutoffrem` instead removes neurons whose bias is below that value. That second rule was experimental and did not help in the original trials.
-- Activation-based deletion is a separate call, [`delete_dead_neurons`](#deleting-dead-neurons). `cutoffrem` is unchanged.
+- **Remove**, optionally, before the split. `cutoffrem` of `0` or at least `1` (the default is `1`) deletes nothing. A value strictly between those is the fraction of the deadest neurons to delete, scored from activations, and that deletion finishes before any neuron is split. It needs an `ActivationTracker`. See [Deleting dead neurons](#deleting-dead-neurons).
 - The last linear or convolution layer is the output head and is never split.
 - If the model already has more than `max_params` parameters, the call does nothing. One call can still overshoot that budget, because the check happens once and then every neuron that qualifies is split.
 
@@ -153,7 +152,7 @@ for epoch in range(epochs):
         optimizer,
         splits=1,        # one extra copy of each selected neuron
         cutoffadd=0.5,   # higher: fewer splits
-        cutoffrem=1.0,   # 1.0 disables removal
+        cutoffrem=1.0,   # 1.0 leaves removal off. 0.1 deletes the deadest 10% first.
         max_params=12_000_000,
         # bias_nudge defaults to +1e-3 on one copy and -1e-3 on the other.
         # Pass 0 for an exact clone.
@@ -179,7 +178,7 @@ This is the path from a small trainable net to a checkpoint you can load for inf
 2. Build the model small. Register linear and convolution layers in forward order, and flatten with `torch.flatten` so a later split can change the width. Roll the dice on a few batches before the first epoch (`roll_dice`). That search is only cheap while the net is narrow.
 3. Train one epoch. After each `backward`, and before `zero_grad`, call `accumulate_gradients`. At the end of the epoch call `gradients_average` with the number of samples you actually saw.
 4. Call `split_neurons` (or `split_ffn_neurons` for a transformer) and keep the optimizer it returns. The next epoch's `step` uses the grown parameters and the copied Adam or SGD moments. Do this between epochs, not mid-batch.
-5. Watch the printed widths. If nothing grows, lower `cutoffadd`. If it grows too fast, raise it. Leave `cutoffrem` at `1` until you have a reason to delete neurons. Deleting changes the function. The default `±1e-3` bias nudge does not, beyond a small nonlinearity error.
+5. Watch the printed widths. If nothing grows, lower `cutoffadd`. If it grows too fast, raise it. Leave `cutoffrem` at `1` until you have a reason to delete neurons. A value between `0` and `1` deletes that fraction of the deadest neurons before the split, and it needs an `ActivationTracker`. Deleting changes the function. The default `±1e-3` bias nudge does not, beyond a small nonlinearity error.
 6. Save the module itself, not a `state_dict` aimed at the original class:
 
 ```python
@@ -264,7 +263,9 @@ On CUDA, `loader_kwargs` pins host memory and defaults to a few workers. Pass `n
 
 ## Deleting dead neurons
 
-`cutoffrem` removes neurons whose gradient is small. A unit can also be idle because it never turns on. `delete_dead_neurons` ranks hidden units by their activations and deletes a fraction of the deadest ones in each eligible layer. Deletion changes the function: that neuron's outgoing contribution is gone. A ReLU that was already outputting zero does not move the function, because it was adding nothing.
+Removal is off unless you ask for it. `cutoffrem` of `0` or at least `1` deletes nothing, and `1` is the default, so a split call that does not mention removal only grows the network. Set `cutoffrem` to a fraction such as `0.1` and pass the `ActivationTracker` that watched training. That fraction of the deadest neurons is deleted first. The accumulated gradients are then index-mapped onto whoever remains, and the split ranks those survivors. A neuron that was deleted is not copied.
+
+`delete_dead_neurons` is the same deletion without a following split. Either way the function changes: that neuron's outgoing contribution is gone. A ReLU that was already outputting zero does not move the function, because it was adding nothing.
 
 The deadness rule depends on the activation. `splitnn.deadness_rule` states each one.
 
@@ -298,6 +299,16 @@ optimizer = splitnn.delete_dead_neurons(
     optimizer,
     percent=10,   # floor(0.10 * width) neurons in each hidden layer
     min_width=1,  # never delete the last neuron of a layer
+)
+
+# Or delete that same fraction, then split whoever is left:
+optimizer = splitnn.split_neurons(
+    model,
+    accumulated,
+    optimizer,
+    cutoffadd=0.5,
+    cutoffrem=0.1,   # off when this is 0 or >= 1
+    tracker=tracker,
 )
 ```
 
